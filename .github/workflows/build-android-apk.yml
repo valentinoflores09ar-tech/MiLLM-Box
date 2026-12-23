@@ -41,19 +41,37 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK 35, NDK 27 (16 KB ELF), and CMake
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager --install \
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "${SDK_ROOT}" ]; then
+            SDK_ROOT="/opt/android-sdk"
+            mkdir -p "${SDK_ROOT}/cmdline-tools"
+          fi
+          SDKM="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${SDKM}" ]; then
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            unzip -q -o /tmp/cmdline-tools.zip -d /tmp/cmdline-unzip
+            mkdir -p "${SDK_ROOT}/cmdline-tools"
+            rm -rf "${SDK_ROOT}/cmdline-tools/latest"
+            mv /tmp/cmdline-unzip/cmdline-tools "${SDK_ROOT}/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unzip
+            SDKM="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          echo "Using sdkmanager: ${SDKM}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "${SDKM}")" >> "$GITHUB_PATH"
+          yes | "${SDKM}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          "${SDKM}" --sdk_root="${SDK_ROOT}" --install \
             "platform-tools" \
             "platforms;android-${ANDROID_COMPILE_SDK}" \
             "build-tools;${ANDROID_BUILD_TOOLS}" \
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${ANDROID_CMAKE_VERSION}"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
