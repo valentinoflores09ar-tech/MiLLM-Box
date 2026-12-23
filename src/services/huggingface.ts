@@ -22,12 +22,18 @@ export interface HfFilterChip {
  */
 export const HF_FILTER_CHIPS: HfFilterChip[] = [
   { id: 'all', label: 'Todos', queryHint: '' },
-  { id: 'under-1gb', label: '< 1 GB', queryHint: '0.5B OR 1B gguf' },
-  { id: '1-2gb', label: '1–2 GB', queryHint: '1.5B OR 3B gguf' },
-  { id: 'vision', label: 'Visión (VL)', queryHint: 'VL gguf' },
-  { id: 'code', label: 'Código', queryHint: 'coder gguf' },
-  { id: 'thinking', label: 'Thinking', queryHint: 'R1 OR thinking gguf' },
-  { id: 'uncensored', label: 'Uncensored / Abliterated', queryHint: 'abliterated gguf' },
+  { id: 'under-1gb', label: '< 1 GB', queryHint: 'Qwen2.5-0.5B' },
+  { id: '1-2gb', label: '1–2 GB', queryHint: 'Llama-3.2-1B' },
+  { id: 'vision', label: 'Visión (VL)', queryHint: 'Qwen2.5-VL' },
+  { id: 'code', label: 'Código', queryHint: 'Qwen2.5-Coder' },
+  { id: 'thinking', label: 'Thinking', queryHint: 'DeepSeek-R1-Distill' },
+  { id: 'uncensored', label: 'Uncensored / Abliterated', queryHint: 'abliterated' },
+];
+
+export const STARTER_HF_REPOS: Array<{ repoId: string; label: string; sizeHint: string }> = [
+  { repoId: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF', label: 'Qwen2.5 0.5B', sizeHint: '~400 MB' },
+  { repoId: 'bartowski/SmolLM2-360M-Instruct-GGUF', label: 'SmolLM2 360M', sizeHint: '~270 MB' },
+  { repoId: 'bartowski/Llama-3.2-1B-Instruct-GGUF', label: 'Llama 3.2 1B', sizeHint: '~800 MB' },
 ];
 
 export interface HfModelSummary {
@@ -99,7 +105,7 @@ export async function searchHuggingFaceGguf(
   const chipObj = HF_FILTER_CHIPS.find((c) => c.id === chip);
   const trimmedQuery = rawQuery.trim();
   const effectiveQuery =
-    trimmedQuery || (chipObj && chipObj.id !== 'all' ? chipObj.queryHint : 'Qwen2.5');
+    trimmedQuery || (chipObj && chipObj.id !== 'all' ? chipObj.queryHint : 'Qwen2.5-0.5B');
 
   const url =
     `https://huggingface.co/api/models?search=${encodeURIComponent(effectiveQuery)}` +

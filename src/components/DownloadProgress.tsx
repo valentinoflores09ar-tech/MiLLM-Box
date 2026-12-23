@@ -1,5 +1,6 @@
 import React from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { useRouter } from 'expo-router';
 import {
   CheckCircle2,
   Pause,
@@ -17,6 +18,7 @@ interface DownloadProgressProps {
 }
 
 export function DownloadProgress({ task }: DownloadProgressProps) {
+  const router = useRouter();
   const pct = Math.min(100, Math.max(0, Math.round(task.progress * 100)));
   const speedMb = task.speedBytesPerSec / (1024 * 1024);
 
@@ -137,6 +139,18 @@ export function DownloadProgress({ task }: DownloadProgressProps) {
         <Text className="mt-1.5 text-xs" style={{ color: COLORS.statusRed }}>
           {task.error}
         </Text>
+      ) : null}
+
+      {task.status === 'completed' ? (
+        <Pressable
+          onPress={() => router.push('/(tabs)/models')}
+          className="mt-2.5 items-center rounded-xl py-2"
+          style={{ backgroundColor: COLORS.accentCyan }}
+        >
+          <Text className="text-xs font-bold" style={{ color: COLORS.bgPrimary }}>
+            Cargar en Modelos →
+          </Text>
+        </Pressable>
       ) : null}
     </View>
   );

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -27,6 +27,7 @@ import { RamBadge } from '../../src/components/RamBadge';
 import { COLORS } from '../../src/constants/theme';
 import {
   HF_FILTER_CHIPS,
+  STARTER_HF_REPOS,
   inspectHuggingFaceRepo,
   searchHuggingFaceGguf,
   type HfFilterChipId,
@@ -42,10 +43,11 @@ import { estimateModelRam, formatBytes } from '../../src/utils/ramEstimator';
 export default function ExploreScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const scrollRef = useRef<ScrollView>(null);
   const params = useLocalSearchParams<{ tab?: string; modelId?: string; quant?: string }>();
 
   const [activeHub, setActiveHub] = useState<'studio' | 'huggingface'>(
-    params.tab === 'huggingface' ? 'huggingface' : 'studio'
+    params.tab === 'studio' || Boolean(params.modelId) ? 'studio' : 'huggingface'
   );
   const [highlightedModelId, setHighlightedModelId] = useState<string | null>(
     params.modelId ?? null
@@ -178,6 +180,27 @@ export default function ExploreScreen() {
     start();
   };
 
+  const handleQuickPickRepo = (item: { repoId: string; label: string }) => {
+    setHfResults((prev) => {
+      if (prev.some((r) => r.id === item.repoId)) {
+        return prev;
+      }
+      const [author, ...rest] = item.repoId.split('/');
+      const stub: HfModelSummary = {
+        id: item.repoId,
+        author: author || 'hf',
+        modelName: rest.join('/') || item.label,
+        downloads: 0,
+        likes: 0,
+        tags: ['gguf'],
+      };
+      return [stub, ...prev];
+    });
+    if (expandedRepoId !== item.repoId) {
+      void handleExpandRepo(item.repoId);
+    }
+  };
+
   const handleDownloadHfFile = (repo: HfRepoInspectResult, file: HfGgufFile) => {
     const mmproj = includeMmproj ? repo.recommendedMmproj : null;
     const estimate = estimateModelRam(file.sizeBytes, hardware.availableRamGb, {
@@ -189,7 +212,9 @@ export default function ExploreScreen() {
 
     const start = () => {
       try {
-        const cleanId = `hf-${repo.repoId.replace(/[^a-zA-Z0-9_-]/g, '_')}-${file.quant}`;
+        const cleanId = `hf-${repo.repoId}-${file.filename.replace(/\.gguf$/i, '')}`
+          .replace(/[^a-zA-Z0-9_-]/g, '_')
+          .slice(0, 96);
         enqueueDownload({
           modelId: cleanId,
           name: `${repo.repoId.split('/').pop() ?? repo.repoId} (${file.quant})`,
@@ -204,6 +229,7 @@ export default function ExploreScreen() {
           mmprojSha256: mmproj?.sha256,
           mmprojSizeBytes: mmproj?.sizeBytes,
         });
+        scrollRef.current?.scrollTo({ y: 0, animated: true });
       } catch (err) {
         Alert.alert(
           'Error de descarga',
@@ -238,6 +264,7 @@ export default function ExploreScreen() {
 
   return (
     <ScrollView
+      ref={scrollRef}
       className="flex-1"
       style={{ backgroundColor: COLORS.bgPrimary }}
       contentContainerStyle={{
@@ -582,6 +609,43 @@ export default function ExploreScreen() {
               );
             })}
           </ScrollView>
+
+          <View className="mt-3">
+            <Text
+              className="mb-1.5 text-[11px] font-bold uppercase tracking-wider"
+              style={{ color: COLORS.textSecondary }}
+            >
+              Recomendados para Android (4 GB RAM)
+            </Text>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={{ gap: 8 }}
+            >
+              {STARTER_HF_REPOS.map((item) => (
+                <Pressable
+                  key={item.repoId}
+                  onPress={() => handleQuickPickRepo(item)}
+                  className="rounded-xl px-3 py-2"
+                  style={{
+                    backgroundColor: COLORS.bgSurface,
+                    borderWidth: 1,
+                    borderColor:
+                      expandedRepoId === item.repoId
+                        ? COLORS.accentCyan
+                        : 'rgba(0, 229, 255, 0.35)',
+                  }}
+                >
+                  <Text className="text-xs font-bold" style={{ color: COLORS.textPrimary }}>
+                    {item.label}
+                  </Text>
+                  <Text className="text-[10px] font-mono" style={{ color: COLORS.accentCyan }}>
+                    {item.sizeHint} · ver GGUF
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
 
           {hfError ? (
             <Text className="mt-3 text-xs" style={{ color: COLORS.statusRed }}>

@@ -34,7 +34,7 @@ export default function ModelSettingsModal() {
     [models, params.modelId, loadedModelId]
   );
 
-  const [draft, setDraft] = useState<GenerationParams>(() => {
+  const initialDraft = useMemo<GenerationParams>(() => {
     if (targetModel?.recommended_params_json) {
       try {
         const parsed = JSON.parse(targetModel.recommended_params_json) as Partial<GenerationParams>;
@@ -44,6 +44,19 @@ export default function ModelSettingsModal() {
       }
     }
     return { ...globalParams };
+  }, [targetModel, globalParams]);
+
+  const [draft, setDraft] = useState<GenerationParams>(initialDraft);
+  const [numInputs, setNumInputs] = useState<Record<
+    'n_threads' | 'max_tokens' | 'temperature' | 'top_p' | 'min_p' | 'repeat_penalty',
+    string
+  >>({
+    n_threads: String(initialDraft.n_threads),
+    max_tokens: String(initialDraft.max_tokens),
+    temperature: String(initialDraft.temperature),
+    top_p: String(initialDraft.top_p),
+    min_p: String(initialDraft.min_p),
+    repeat_penalty: String(initialDraft.repeat_penalty),
   });
 
   const estimate = estimateModelRam(
@@ -56,21 +69,52 @@ export default function ModelSettingsModal() {
     }
   );
 
-  const setNumField = (key: keyof GenerationParams, raw: string, fallback: number) => {
-    const val = Number.parseFloat(raw);
-    setDraft((prev) => ({
-      ...prev,
-      [key]: Number.isFinite(val) ? val : fallback,
-    }));
+  type NumericParamKey =
+    | 'n_threads'
+    | 'max_tokens'
+    | 'temperature'
+    | 'top_p'
+    | 'min_p'
+    | 'repeat_penalty';
+
+  const setNumField = (key: NumericParamKey, raw: string) => {
+    setNumInputs((prev) => ({ ...prev, [key]: raw }));
+    const normalized = raw.replace(',', '.').trim();
+    const val = Number.parseFloat(normalized);
+    if (Number.isFinite(val)) {
+      setDraft((prev) => ({ ...prev, [key]: val }));
+    }
+  };
+
+  const clampNum = (raw: string, fallback: number, min: number, max: number, isInt = false) => {
+    const parsed = Number.parseFloat(raw.replace(',', '.').trim());
+    const base = Number.isFinite(parsed) ? parsed : fallback;
+    const clamped = Math.min(max, Math.max(min, base));
+    return isInt ? Math.round(clamped) : clamped;
   };
 
   const handleSave = async (reloadIfLoaded: boolean) => {
-    await updateGenerationParams(draft);
+    const sanitized: GenerationParams = {
+      ...draft,
+      n_threads: clampNum(
+        numInputs.n_threads,
+        Math.max(2, Math.floor(hardware.cpuCores / 2)),
+        1,
+        16,
+        true
+      ),
+      max_tokens: clampNum(numInputs.max_tokens, 1024, 32, 8192, true),
+      temperature: clampNum(numInputs.temperature, 0.7, 0, 2),
+      top_p: clampNum(numInputs.top_p, 0.9, 0.05, 1),
+      min_p: clampNum(numInputs.min_p, 0.05, 0, 1),
+      repeat_penalty: clampNum(numInputs.repeat_penalty, 1.1, 1, 2),
+    };
+    await updateGenerationParams(sanitized);
     if (targetModel) {
-      await saveModelRecommendedParams(targetModel.id, draft);
+      await saveModelRecommendedParams(targetModel.id, sanitized);
       if (reloadIfLoaded && loadedKind === 'local' && loadedModelId === targetModel.id) {
         try {
-          await loadLocalModel(targetModel.id, draft);
+          await loadLocalModel(targetModel.id, sanitized);
         } catch (err) {
           Alert.alert(
             'Guardado con aviso',
@@ -211,10 +255,8 @@ export default function ModelSettingsModal() {
               Threads CPU (n_threads)
             </Text>
             <TextInput
-              value={String(draft.n_threads)}
-              onChangeText={(t) =>
-                setNumField('n_threads', t, Math.max(2, Math.floor(hardware.cpuCores / 2)))
-              }
+              value={numInputs.n_threads}
+              onChangeText={(t) => setNumField('n_threads', t)}
               keyboardType="number-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -225,8 +267,8 @@ export default function ModelSettingsModal() {
               Max Tokens
             </Text>
             <TextInput
-              value={String(draft.max_tokens)}
-              onChangeText={(t) => setNumField('max_tokens', t, 1024)}
+              value={numInputs.max_tokens}
+              onChangeText={(t) => setNumField('max_tokens', t)}
               keyboardType="number-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -240,8 +282,8 @@ export default function ModelSettingsModal() {
               Temperatura
             </Text>
             <TextInput
-              value={String(draft.temperature)}
-              onChangeText={(t) => setNumField('temperature', t, 0.7)}
+              value={numInputs.temperature}
+              onChangeText={(t) => setNumField('temperature', t)}
               keyboardType="decimal-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -252,8 +294,8 @@ export default function ModelSettingsModal() {
               Top-P
             </Text>
             <TextInput
-              value={String(draft.top_p)}
-              onChangeText={(t) => setNumField('top_p', t, 0.9)}
+              value={numInputs.top_p}
+              onChangeText={(t) => setNumField('top_p', t)}
               keyboardType="decimal-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -267,8 +309,8 @@ export default function ModelSettingsModal() {
               Min-P
             </Text>
             <TextInput
-              value={String(draft.min_p)}
-              onChangeText={(t) => setNumField('min_p', t, 0.05)}
+              value={numInputs.min_p}
+              onChangeText={(t) => setNumField('min_p', t)}
               keyboardType="decimal-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -279,8 +321,8 @@ export default function ModelSettingsModal() {
               Repeat Penalty
             </Text>
             <TextInput
-              value={String(draft.repeat_penalty)}
-              onChangeText={(t) => setNumField('repeat_penalty', t, 1.1)}
+              value={numInputs.repeat_penalty}
+              onChangeText={(t) => setNumField('repeat_penalty', t)}
               keyboardType="decimal-pad"
               className="rounded-xl px-3 py-2 text-xs font-mono"
               style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}
@@ -305,7 +347,16 @@ export default function ModelSettingsModal() {
         <Pressable
           onPress={async () => {
             await resetAdaptiveParams();
-            setDraft(useSettingsStore.getState().generationParams);
+            const next = useSettingsStore.getState().generationParams;
+            setDraft(next);
+            setNumInputs({
+              n_threads: String(next.n_threads),
+              max_tokens: String(next.max_tokens),
+              temperature: String(next.temperature),
+              top_p: String(next.top_p),
+              min_p: String(next.min_p),
+              repeat_penalty: String(next.repeat_penalty),
+            });
           }}
           className="flex-row items-center justify-center rounded-xl py-2.5"
           style={{

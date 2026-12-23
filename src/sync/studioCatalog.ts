@@ -20,7 +20,7 @@ export interface CatalogSyncResult {
  */
 export const FALLBACK_STUDIO_CATALOG: CatalogDocument = {
   schema_version: '1.0',
-  updated_at: '2026-12-22T22:00:00Z',
+  updated_at: '2026-12-23T08:00:00Z',
   studio_url: STUDIO_WEB_URL,
   models: [
     {
@@ -28,11 +28,11 @@ export const FALLBACK_STUDIO_CATALOG: CatalogDocument = {
       name: 'MiLLM-ES v2 88M (Q8_0)',
       version: '2.0.0',
       origin: 'studio-official',
-      status: 'available',
+      status: 'coming_soon',
       quant: 'Q8_0',
       size_bytes: 105115616,
-      sha256: 'e0b8a9fb6558ad4edd53979661e8145c6ec809a483f079141fb172bf4eb15f6c',
-      url: 'https://github.com/valentinoflores09ar-tech/MiLLM-Studio/releases/latest/download/millm-es-v2-88m-q8_0.gguf',
+      sha256: '',
+      url: '',
       chat_template: 'millm',
       recommended_params: {
         n_ctx: 1024,
@@ -54,11 +54,11 @@ export const FALLBACK_STUDIO_CATALOG: CatalogDocument = {
       name: 'MiLLM-ES v2 88M (Q4_K_M)',
       version: '2.0.0',
       origin: 'studio-official',
-      status: 'available',
+      status: 'coming_soon',
       quant: 'Q4_K_M',
       size_bytes: 61795328,
-      sha256: 'c5aeb516dc7635dab1c54839d827c57d7db791b7f7eb9c6bc2f70edad169dbf0',
-      url: 'https://github.com/valentinoflores09ar-tech/MiLLM-Studio/releases/latest/download/millm-es-v2-88m-q4_k_m.gguf',
+      sha256: '',
+      url: '',
       chat_template: 'millm',
       recommended_params: {
         n_ctx: 1024,

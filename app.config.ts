@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'MiLLM-Box',
   slug: 'millm-box',
-  version: '1.0.1',
+  version: '1.1.0',
   orientation: 'portrait',
   scheme: 'millmbox',
   userInterfaceStyle: 'dark',
@@ -25,7 +25,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   },
   android: {
     package: 'com.millm.box',
-    versionCode: 2,
+    versionCode: 3,
     softwareKeyboardLayoutMode: 'resize',
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
