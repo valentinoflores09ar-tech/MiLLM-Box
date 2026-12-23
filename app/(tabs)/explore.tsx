@@ -353,6 +353,39 @@ export default function ExploreScreen() {
             </Text>
           ) : null}
 
+          {studioCatalog.models.length === 0 ||
+          studioCatalog.models.every((m) => m.status !== 'available' || !m.url) ? (
+            <View
+              className="mb-3 rounded-2xl p-4"
+              style={{
+                backgroundColor: 'rgba(0, 229, 255, 0.08)',
+                borderWidth: 1,
+                borderColor: 'rgba(0, 229, 255, 0.35)',
+              }}
+            >
+              <View className="flex-row items-center">
+                <Search size={16} color={COLORS.accentCyan} />
+                <Text className="ml-2 flex-1 text-sm font-bold" style={{ color: COLORS.textPrimary }}>
+                  Modelos GGUF listos para probar hoy
+                </Text>
+              </View>
+              <Text className="mt-1.5 text-xs leading-5" style={{ color: COLORS.textSecondary }}>
+                Los modelos oficiales MiLLM-ES 300M se están preparando. Mientras tanto podés
+                descargar modelos GGUF ligeros y funcionales directo desde Hugging Face Hub.
+              </Text>
+              <Pressable
+                onPress={() => setActiveHub('huggingface')}
+                className="mt-3 flex-row items-center justify-center rounded-xl py-2.5"
+                style={{ backgroundColor: COLORS.accentCyan }}
+              >
+                <Download size={15} color={COLORS.bgPrimary} />
+                <Text className="ml-2 text-xs font-bold" style={{ color: COLORS.bgPrimary }}>
+                  Ir a Hugging Face Hub
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
           {studioCatalog.models.map((model) => {
             const isHighlighted = highlightedModelId === model.id;
             const isInstalled = localModels.some((m) => m.id === model.id);

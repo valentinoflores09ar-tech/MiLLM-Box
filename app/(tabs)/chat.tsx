@@ -137,7 +137,7 @@ export default function ChatScreen() {
     <KeyboardAvoidingView
       className="flex-1"
       style={{ backgroundColor: COLORS.bgPrimary, paddingTop: insets.top }}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       {/* Top Bar */}
       <View
@@ -273,13 +273,28 @@ export default function ChatScreen() {
 
           <View className="mt-6 w-full gap-2.5">
             <Pressable
-              onPress={() => router.push('/(tabs)/models')}
+              onPress={() => router.push('/(tabs)/explore')}
               className="flex-row items-center justify-center rounded-xl py-3"
               style={{ backgroundColor: COLORS.accentCyan }}
             >
-              <Cpu size={16} color={COLORS.bgPrimary} />
+              <Sparkles size={16} color={COLORS.bgPrimary} />
               <Text className="ml-2 text-sm font-bold" style={{ color: COLORS.bgPrimary }}>
-                Cargar / Importar GGUF
+                Explorar y descargar modelos (Hub)
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push('/(tabs)/models')}
+              className="flex-row items-center justify-center rounded-xl py-3"
+              style={{
+                backgroundColor: COLORS.bgSurface,
+                borderWidth: 1,
+                borderColor: COLORS.borderSubtle,
+              }}
+            >
+              <Cpu size={16} color={COLORS.textPrimary} />
+              <Text className="ml-2 text-sm font-semibold" style={{ color: COLORS.textPrimary }}>
+                Cargar / Importar GGUF local
               </Text>
             </Pressable>
 
