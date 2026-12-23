@@ -30,7 +30,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       foregroundImage: './assets/adaptive-icon.png',
       backgroundColor: '#0B0E14',
     },
-    edgeToEdgeEnabled: true,
     permissions: [
       'android.permission.INTERNET',
       'android.permission.CAMERA',
