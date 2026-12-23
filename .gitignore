@@ -1,0 +1,31 @@
+# Dependencies & Expo
+node_modules/
+.expo/
+dist/
+web-build/
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.tsbuildinfo
+
+# Native prebuild output (generated in Colab / GitHub Actions)
+/android
+/ios
+
+# Binaries, models & signing secrets
+*.apk
+*.aab
+*.gguf
+*.bin
+*.keystore
+*.jks
+google-services.json
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+motivacion.txt

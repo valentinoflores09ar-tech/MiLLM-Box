@@ -1,0 +1,228 @@
+import { getHfToken } from '../engine/remoteApi';
+import { inferQuantFromText } from '../sync/deepLinkHandler';
+import { inferChatTemplate, type ChatTemplateName } from '../utils/chatTemplates';
+
+export type HfFilterChipId =
+  | 'all'
+  | 'under-1gb'
+  | '1-2gb'
+  | 'vision'
+  | 'code'
+  | 'thinking'
+  | 'uncensored';
+
+export interface HfFilterChip {
+  id: HfFilterChipId;
+  label: string;
+  queryHint: string;
+}
+
+/**
+ * Exact 6 quick filter chips from SPEC §6 (+ Todos).
+ */
+export const HF_FILTER_CHIPS: HfFilterChip[] = [
+  { id: 'all', label: 'Todos', queryHint: '' },
+  { id: 'under-1gb', label: '< 1 GB', queryHint: '0.5B OR 1B gguf' },
+  { id: '1-2gb', label: '1–2 GB', queryHint: '1.5B OR 3B gguf' },
+  { id: 'vision', label: 'Visión (VL)', queryHint: 'VL gguf' },
+  { id: 'code', label: 'Código', queryHint: 'coder gguf' },
+  { id: 'thinking', label: 'Thinking', queryHint: 'R1 OR thinking gguf' },
+  { id: 'uncensored', label: 'Uncensored / Abliterated', queryHint: 'abliterated gguf' },
+];
+
+export interface HfModelSummary {
+  id: string;
+  author: string;
+  modelName: string;
+  downloads: number;
+  likes: number;
+  tags: string[];
+  lastModified?: string;
+}
+
+export interface HfGgufFile {
+  filename: string;
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+  quant: string;
+  downloadUrl: string;
+  isMmproj: boolean;
+}
+
+export interface HfRepoInspectResult {
+  repoId: string;
+  chatTemplate: ChatTemplateName;
+  ggufFiles: HfGgufFile[];
+  mmprojFiles: HfGgufFile[];
+  recommendedMmproj: HfGgufFile | null;
+}
+
+interface HfApiSearchItem {
+  id?: string;
+  modelId?: string;
+  downloads?: number;
+  likes?: number;
+  tags?: string[];
+  lastModified?: string;
+}
+
+interface HfApiTreeEntry {
+  type?: string;
+  path?: string;
+  size?: number;
+  lfs?: {
+    oid?: string;
+    size?: number;
+  };
+}
+
+async function buildHfHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  const token = await getHfToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+/**
+ * SPEC §6:
+ * GET https://huggingface.co/api/models?search={query}&filter=gguf&sort=downloads&direction=-1&limit=20
+ */
+export async function searchHuggingFaceGguf(
+  rawQuery: string,
+  chip: HfFilterChipId = 'all'
+): Promise<HfModelSummary[]> {
+  const chipObj = HF_FILTER_CHIPS.find((c) => c.id === chip);
+  const trimmedQuery = rawQuery.trim();
+  const effectiveQuery =
+    trimmedQuery || (chipObj && chipObj.id !== 'all' ? chipObj.queryHint : 'Qwen2.5');
+
+  const url =
+    `https://huggingface.co/api/models?search=${encodeURIComponent(effectiveQuery)}` +
+    `&filter=gguf&sort=downloads&direction=-1&limit=20`;
+
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: await buildHfHeaders(),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Hugging Face API respondió HTTP ${response.status}.`);
+  }
+
+  const items = (await response.json()) as HfApiSearchItem[];
+  if (!Array.isArray(items)) return [];
+
+  return items
+    .map((item): HfModelSummary | null => {
+      const repoId = item.id ?? item.modelId;
+      if (!repoId) return null;
+      const [author, ...rest] = repoId.split('/');
+      return {
+        id: repoId,
+        author: author || 'hf',
+        modelName: rest.join('/') || repoId,
+        downloads: item.downloads ?? 0,
+        likes: item.likes ?? 0,
+        tags: Array.isArray(item.tags) ? item.tags : [],
+        lastModified: item.lastModified,
+      };
+    })
+    .filter((entry): entry is HfModelSummary => entry !== null);
+}
+
+/**
+ * SPEC §6:
+ * GET https://huggingface.co/api/models/{repo_id}/tree/main
+ * Filters `.gguf` files, detects `mmproj` vision projectors automatically,
+ * extracts exact `size` and `lfs.oid` (SHA-256), and constructs resolve/main URLs.
+ */
+export async function inspectHuggingFaceRepo(
+  repoId: string,
+  sizeChipFilter: HfFilterChipId = 'all'
+): Promise<HfRepoInspectResult> {
+  const safeRepoId = repoId.trim();
+  const encodedRepo = safeRepoId
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  const url = `https://huggingface.co/api/models/${encodedRepo}/tree/main`;
+
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: await buildHfHeaders(),
+  });
+
+  if (!response.ok) {
+    throw new Error(`No se pudieron listar archivos de ${safeRepoId} (HTTP ${response.status}).`);
+  }
+
+  const entries = (await response.json()) as HfApiTreeEntry[];
+  if (!Array.isArray(entries)) {
+    return {
+      repoId: safeRepoId,
+      chatTemplate: inferChatTemplate(safeRepoId),
+      ggufFiles: [],
+      mmprojFiles: [],
+      recommendedMmproj: null,
+    };
+  }
+
+  const allGguf: HfGgufFile[] = [];
+  for (const entry of entries) {
+    const filePath = entry.path ?? '';
+    if (entry.type !== 'file' || !filePath.toLowerCase().endsWith('.gguf')) continue;
+
+    const filename = filePath.split('/').pop() ?? filePath;
+    const sizeBytes = entry.lfs?.size ?? entry.size ?? 0;
+    const sha256 = (entry.lfs?.oid ?? '').trim().toLowerCase();
+    const isMmproj = filename.toLowerCase().includes('mmproj');
+    const encodedPath = filePath
+      .split('/')
+      .map((s) => encodeURIComponent(s))
+      .join('/');
+
+    allGguf.push({
+      filename,
+      path: filePath,
+      sizeBytes,
+      sha256,
+      quant: isMmproj ? 'MMPROJ' : inferQuantFromText(filename),
+      downloadUrl: `https://huggingface.co/${encodedRepo}/resolve/main/${encodedPath}`,
+      isMmproj,
+    });
+  }
+
+  const mmprojFiles = allGguf
+    .filter((f) => f.isMmproj)
+    .sort((a, b) => a.sizeBytes - b.sizeBytes);
+
+  let ggufFiles = allGguf
+    .filter((f) => !f.isMmproj)
+    .sort((a, b) => a.sizeBytes - b.sizeBytes);
+
+  const GB = 1024 * 1024 * 1024;
+  if (sizeChipFilter === 'under-1gb') {
+    const filtered = ggufFiles.filter((f) => f.sizeBytes > 0 && f.sizeBytes < GB);
+    if (filtered.length > 0) ggufFiles = filtered;
+  } else if (sizeChipFilter === '1-2gb') {
+    const filtered = ggufFiles.filter((f) => f.sizeBytes >= GB && f.sizeBytes <= 2 * GB);
+    if (filtered.length > 0) ggufFiles = filtered;
+  }
+
+  // Prefer F16/Q8 mmproj projector when present
+  const recommendedMmproj =
+    mmprojFiles.find((f) => /f16|q8_0/i.test(f.filename)) ?? mmprojFiles[0] ?? null;
+
+  return {
+    repoId: safeRepoId,
+    chatTemplate: inferChatTemplate(safeRepoId),
+    ggufFiles,
+    mmprojFiles,
+    recommendedMmproj,
+  };
+}

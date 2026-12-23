@@ -1,0 +1,192 @@
+name: Build MiLLM-Box Android APK (Android 10-16 arm64-v8a)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build arm64-v8a Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+
+    env:
+      CI: "1"
+      ANDROID_COMPILE_SDK: "35"
+      ANDROID_BUILD_TOOLS: "35.0.0"
+      ANDROID_NDK_VERSION: "27.1.12297006"
+      ANDROID_CMAKE_VERSION: "3.22.1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 35, NDK 27 (16 KB ELF), and CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify or generate icon PNG assets
+        run: |
+          if [ ! -f "assets/icon.png" ] && [ -f "MiLLM-box.icon.jpeg" ]; then
+            python3 -m pip install --quiet Pillow
+            python3 -c "
+          from PIL import Image
+          src = Image.open('MiLLM-box.icon.jpeg').convert('RGBA')
+          w, h = src.size
+          s = min(w, h)
+          c = src.crop(((w-s)//2, (h-s)//2, (w+s)//2, (h+s)//2))
+          c.resize((1024, 1024), Image.Resampling.LANCZOS).save('assets/icon.png', 'PNG', optimize=True)
+          bg = Image.new('RGBA', (1024, 1024), (11, 14, 20, 255))
+          bg.paste(c.resize((680, 680), Image.Resampling.LANCZOS), (172, 172))
+          bg.save('assets/adaptive-icon.png', 'PNG', optimize=True)
+          sp = Image.new('RGBA', (1024, 1024), (11, 14, 20, 255))
+          sp.paste(c.resize((512, 512), Image.Resampling.LANCZOS), (256, 256))
+          sp.save('assets/splash-icon.png', 'PNG', optimize=True)
+          "
+          fi
+
+      - name: Install npm dependencies
+        run: |
+          if [ -f "package-lock.json" ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: Validate JS configs and TypeScript strict
+        run: |
+          npm run check:configs
+          npx tsc --noEmit
+
+      - name: Expo Prebuild Android (clean)
+        run: npx expo prebuild --platform android --clean
+
+      - name: Configure Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MILLM_KEYSTORE_PASSWORD: ${{ secrets.MILLM_KEYSTORE_PASSWORD }}
+          MILLM_KEY_ALIAS: ${{ secrets.MILLM_KEY_ALIAS }}
+          MILLM_KEY_PASSWORD: ${{ secrets.MILLM_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${GITHUB_WORKSPACE}/android/app/millm-box-release.keystore"
+          STORE_PASS="${MILLM_KEYSTORE_PASSWORD:-millmbox-ci-release}"
+          KEY_ALIAS="${MILLM_KEY_ALIAS:-millmbox}"
+          KEY_PASS="${MILLM_KEY_PASSWORD:-millmbox-ci-release}"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_PATH}"
+          else
+            keytool -genkeypair -v \
+              -storetype PKCS12 \
+              -keystore "${KEYSTORE_PATH}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${STORE_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -dname "CN=MiLLM-Box CI, OU=MiLLM Studio, O=MiLLM, C=AR" >/dev/null
+          fi
+
+          {
+            echo ""
+            echo "MILLM_RELEASE_STORE_FILE=${KEYSTORE_PATH}"
+            echo "MILLM_RELEASE_STORE_PASSWORD=${STORE_PASS}"
+            echo "MILLM_RELEASE_KEY_ALIAS=${KEY_ALIAS}"
+            echo "MILLM_RELEASE_KEY_PASSWORD=${KEY_PASS}"
+          } >> android/gradle.properties
+
+          python3 -c "
+          import re
+          from pathlib import Path
+
+          p = Path('android/app/build.gradle')
+          text = p.read_text(encoding='utf-8')
+          if 'MILLM_RELEASE_STORE_FILE' not in text:
+              block = '''        release {
+                      if (project.hasProperty('MILLM_RELEASE_STORE_FILE')) {
+                          storeFile file(MILLM_RELEASE_STORE_FILE)
+                          storePassword MILLM_RELEASE_STORE_PASSWORD
+                          keyAlias MILLM_RELEASE_KEY_ALIAS
+                          keyPassword MILLM_RELEASE_KEY_PASSWORD
+                      }
+                  }
+          '''
+              text, sig_count = re.subn(r'(signingConfigs\s*\{\r?\n)', r'\1' + block, text, count=1)
+              assert sig_count == 1, 'Missing signingConfigs block in android/app/build.gradle'
+              text, rel_count = re.subn(
+                  r'(buildTypes\s*\{[\s\S]*?\brelease\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug',
+                  r'\1signingConfig signingConfigs.release',
+                  text,
+                  count=1,
+              )
+              assert rel_count == 1 and 'signingConfig signingConfigs.release' in text, (
+                  'Failed to wire signingConfigs.release in buildTypes.release'
+              )
+              p.write_text(text, encoding='utf-8')
+          "
+
+      - name: Build Android Release APK (arm64-v8a)
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Package APK & Generate SHA256SUMS.txt
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/MiLLM-Box-arm64-v8a-release.apk
+          cd dist
+          sha256sum MiLLM-Box-arm64-v8a-release.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiLLM-Box-Android-10-16-arm64-v8a
+          path: |
+            dist/MiLLM-Box-arm64-v8a-release.apk
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MiLLM-Box-arm64-v8a-release.apk
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
