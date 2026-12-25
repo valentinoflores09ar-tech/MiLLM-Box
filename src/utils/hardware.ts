@@ -1,3 +1,4 @@
+import * as FileSystem from 'expo-file-system';
 import { Platform } from 'react-native';
 import DeviceInfo from 'react-native-device-info';
 import type { GenerationParams } from '../engine/types';
@@ -18,6 +19,7 @@ export interface DeviceHardwareInfo {
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const BYTES_PER_MB = 1024 * 1024;
+const DISK_HEADROOM_BYTES = 128 * BYTES_PER_MB;
 
 function detectCpuCores(totalRamGb: number): number {
   const nav = (globalThis as unknown as { navigator?: { hardwareConcurrency?: number } })
@@ -32,7 +34,7 @@ function detectCpuCores(totalRamGb: number): number {
 
 /**
  * Estimates real allocatable RAM for native GGUF mmap + KV cache on Android 10-16.
- * Android reserves ~1.5-2.5 GB for kernel, SystemUI, and background services even when
+ * Android reserves ~1.3-2.2 GB for kernel, SystemUI, and background services even when
  * largeHeap is enabled, so conservative headroom prevents OOM kills on 4 GB devices
  * while unlocking 4096+ context on 8-16+ GB flagships.
  */
@@ -60,6 +62,39 @@ export function computeAllocatableRamGb(totalRamGb: number, usedMemoryMb: number
   return Number(Math.max(0.8, Math.min(byFraction, byReserve)).toFixed(2));
 }
 
+export async function getFreeDiskBytes(): Promise<number> {
+  try {
+    const fsBytes = await FileSystem.getFreeDiskStorageAsync();
+    if (typeof fsBytes === 'number' && Number.isFinite(fsBytes) && fsBytes > 0) {
+      return fsBytes;
+    }
+  } catch {
+    // Fallback to DeviceInfo below
+  }
+  try {
+    const diBytes = await DeviceInfo.getFreeDiskStorage();
+    if (typeof diBytes === 'number' && Number.isFinite(diBytes) && diBytes > 0) {
+      return diBytes;
+    }
+  } catch {
+    // Unknown storage environment
+  }
+  return 8 * BYTES_PER_GB;
+}
+
+export async function ensureEnoughDiskSpace(requiredBytes: number): Promise<void> {
+  if (!Number.isFinite(requiredBytes) || requiredBytes <= 0) return;
+  const freeBytes = await getFreeDiskBytes();
+  const needed = requiredBytes + DISK_HEADROOM_BYTES;
+  if (freeBytes < needed) {
+    const freeMb = (freeBytes / BYTES_PER_MB).toFixed(0);
+    const neededMb = (needed / BYTES_PER_MB).toFixed(0);
+    throw new Error(
+      `Espacio insuficiente en almacenamiento: tienes ${freeMb} MB libres y se requieren al menos ${neededMb} MB.`
+    );
+  }
+}
+
 export async function getDeviceHardwareInfo(): Promise<DeviceHardwareInfo> {
   try {
     const [
@@ -71,7 +106,7 @@ export async function getDeviceHardwareInfo(): Promise<DeviceHardwareInfo> {
     ] = await Promise.all([
       DeviceInfo.getTotalMemory().catch(() => 4 * BYTES_PER_GB),
       DeviceInfo.getUsedMemory().catch(() => 180 * BYTES_PER_MB),
-      DeviceInfo.getFreeDiskStorage().catch(() => 8 * BYTES_PER_GB),
+      getFreeDiskBytes(),
       DeviceInfo.supportedAbis().catch(() => ['arm64-v8a']),
       Platform.OS === 'android' ? DeviceInfo.getApiLevel().catch(() => 34) : Promise.resolve(0),
     ]);

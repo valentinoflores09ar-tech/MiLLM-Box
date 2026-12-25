@@ -101,16 +101,17 @@ jobs:
           if [ -f "package-lock.json" ]; then
             npm ci --legacy-peer-deps
           else
-            npm install --legacy-peer-deps
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
-      - name: Validate JS configs and TypeScript strict
+      - name: Validate JS configs, v1.2.0 unit tests, and TypeScript strict
         run: |
           npm run check:configs
+          npm test
           npx tsc --noEmit
 
-      - name: Expo Prebuild Android (clean)
-        run: npx expo prebuild --platform android --clean
+      - name: Expo Prebuild Android (clean, no-install)
+        run: npx expo prebuild --platform android --clean --no-install
 
       - name: Configure Release Keystore
         env:

@@ -18,7 +18,6 @@ import {
   QrCode,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -28,6 +27,7 @@ import { COLORS } from '../../src/constants/theme';
 import {
   HF_FILTER_CHIPS,
   STARTER_HF_REPOS,
+  filterGgufFilesByChip,
   inspectHuggingFaceRepo,
   searchHuggingFaceGguf,
   type HfFilterChipId,
@@ -51,6 +51,9 @@ export default function ExploreScreen() {
   );
   const [highlightedModelId, setHighlightedModelId] = useState<string | null>(
     params.modelId ?? null
+  );
+  const [highlightedQuant, setHighlightedQuant] = useState<string>(
+    (params.quant ?? '').trim().toUpperCase()
   );
 
   // Hugging Face state
@@ -82,9 +85,10 @@ export default function ExploreScreen() {
     if (params.modelId) {
       setActiveHub('studio');
       setHighlightedModelId(params.modelId);
+      setHighlightedQuant((params.quant ?? '').trim().toUpperCase());
       void syncCatalog(false);
     }
-  }, [params.modelId, syncCatalog]);
+  }, [params.modelId, params.quant, syncCatalog]);
 
   const runHfSearch = async (queryText: string, chipId: HfFilterChipId) => {
     setHfLoading(true);
@@ -115,7 +119,7 @@ export default function ExploreScreen() {
 
     setInspectingRepoId(repoId);
     try {
-      const details = await inspectHuggingFaceRepo(repoId, hfChip);
+      const details = await inspectHuggingFaceRepo(repoId);
       setRepoDetails((prev) => ({ ...prev, [repoId]: details }));
     } catch (err) {
       Alert.alert(
@@ -302,7 +306,11 @@ export default function ExploreScreen() {
       {/* Dual Hub Switcher */}
       <View
         className="mt-4 flex-row rounded-xl p-1"
-        style={{ backgroundColor: COLORS.bgSurface, borderWidth: 1, borderColor: COLORS.borderSubtle }}
+        style={{
+          backgroundColor: COLORS.bgSurface,
+          borderWidth: 1,
+          borderColor: COLORS.borderSubtle,
+        }}
       >
         <Pressable
           onPress={() => setActiveHub('studio')}
@@ -392,13 +400,16 @@ export default function ExploreScreen() {
             >
               <View className="flex-row items-center">
                 <Search size={16} color={COLORS.accentCyan} />
-                <Text className="ml-2 flex-1 text-sm font-bold" style={{ color: COLORS.textPrimary }}>
+                <Text
+                  className="ml-2 flex-1 text-sm font-bold"
+                  style={{ color: COLORS.textPrimary }}
+                >
                   Modelos GGUF listos para probar hoy
                 </Text>
               </View>
               <Text className="mt-1.5 text-xs leading-5" style={{ color: COLORS.textSecondary }}>
-                Los modelos oficiales MiLLM-ES 300M se están preparando. Mientras tanto podés
-                descargar modelos GGUF ligeros y funcionales directo desde Hugging Face Hub.
+                Los modelos oficiales MiLLM-ES se están preparando. Mientras tanto podés descargar
+                modelos GGUF ligeros y funcionales al instante desde Hugging Face Hub.
               </Text>
               <Pressable
                 onPress={() => setActiveHub('huggingface')}
@@ -414,7 +425,16 @@ export default function ExploreScreen() {
           ) : null}
 
           {studioCatalog.models.map((model) => {
-            const isHighlighted = highlightedModelId === model.id;
+            const matchesId = highlightedModelId === model.id;
+            const matchesPrefixAndQuant =
+              Boolean(highlightedModelId) &&
+              Boolean(highlightedQuant) &&
+              model.id.toLowerCase().includes(highlightedModelId!.toLowerCase()) &&
+              model.quant.toUpperCase() === highlightedQuant;
+            const isHighlighted =
+              (matchesId && (!highlightedQuant || model.quant.toUpperCase() === highlightedQuant)) ||
+              matchesPrefixAndQuant;
+
             const isInstalled = localModels.some((m) => m.id === model.id);
             const hasUpdate = Boolean(updatesAvailable[model.id]);
             const isComingSoon = model.status === 'coming_soon' || !model.url;
@@ -431,7 +451,7 @@ export default function ExploreScreen() {
                 className="mb-3 rounded-2xl p-3.5"
                 style={{
                   backgroundColor: COLORS.bgSurface,
-                  borderWidth: 1,
+                  borderWidth: isHighlighted ? 2 : 1,
                   borderColor: isHighlighted ? COLORS.accentOrange : COLORS.borderSubtle,
                 }}
               >
@@ -476,14 +496,6 @@ export default function ExploreScreen() {
                   <Text className="text-xs font-mono" style={{ color: COLORS.textSecondary }}>
                     v{model.version} · {model.quant} · {formatBytes(model.size_bytes)}
                   </Text>
-                  {model.sha256 ? (
-                    <View className="flex-row items-center">
-                      <ShieldCheck size={12} color={COLORS.statusGreen} />
-                      <Text className="ml-1 text-[11px]" style={{ color: COLORS.statusGreen }}>
-                        SHA-256
-                      </Text>
-                    </View>
-                  ) : null}
                 </View>
 
                 <View className="mt-2.5">
@@ -533,7 +545,7 @@ export default function ExploreScreen() {
                         {hasUpdate
                           ? `Actualizar a v${model.version}`
                           : isInstalled
-                            ? 'Re-descargar (verificado)'
+                            ? 'Re-descargar GGUF'
                             : 'Descargar GGUF'}
                       </Text>
                     </Pressable>
@@ -666,6 +678,9 @@ export default function ExploreScreen() {
                 const isExpanded = expandedRepoId === repo.id;
                 const details = repoDetails[repo.id];
                 const isInspecting = inspectingRepoId === repo.id;
+                const visibleFiles = details
+                  ? filterGgufFilesByChip(details.ggufFiles, hfChip)
+                  : [];
 
                 return (
                   <View
@@ -730,7 +745,7 @@ export default function ExploreScreen() {
                                     : COLORS.borderSubtle,
                                 }}
                               >
-                                <View className="flex-row items-center flex-1 pr-2">
+                                <View className="flex-1 flex-row items-center pr-2">
                                   <Eye size={14} color={COLORS.statusGreen} />
                                   <Text
                                     numberOfLines={1}
@@ -757,8 +772,27 @@ export default function ExploreScreen() {
                               <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
                                 No se encontraron archivos .gguf compatibles en main.
                               </Text>
+                            ) : visibleFiles.length === 0 ? (
+                              <View className="rounded-xl p-3" style={{ backgroundColor: COLORS.bgSurface }}>
+                                <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
+                                  Este repositorio no tiene cuantizaciones en el rango{' '}
+                                  {hfChip === 'under-1gb' ? '< 1 GB' : '1–2 GB'}.
+                                </Text>
+                                <Pressable
+                                  onPress={() => setHfChip('all')}
+                                  className="mt-2 self-start rounded-lg px-3 py-1.5"
+                                  style={{ backgroundColor: COLORS.bgElevated }}
+                                >
+                                  <Text
+                                    className="text-xs font-bold"
+                                    style={{ color: COLORS.accentCyan }}
+                                  >
+                                    Mostrar todas las cuantizaciones ({details.ggufFiles.length})
+                                  </Text>
+                                </Pressable>
+                              </View>
                             ) : (
-                              details.ggufFiles.slice(0, 12).map((file) => {
+                              visibleFiles.slice(0, 14).map((file) => {
                                 const estimate = estimateModelRam(
                                   file.sizeBytes,
                                   hardware.availableRamGb,
@@ -796,7 +830,6 @@ export default function ExploreScreen() {
                                           style={{ color: COLORS.textSecondary }}
                                         >
                                           {file.quant} · {formatBytes(file.sizeBytes)}
-                                          {file.sha256 ? ' · SHA-256' : ''}
                                         </Text>
                                       </View>
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MiLLM-Box — Turnkey Android 10-16 (API 26-36, arm64-v8a, 16 KB ELF aligned) APK Builder
+# MiLLM-Box v1.2.0 — Turnkey Android 10-16 (API 26-36, arm64-v8a, 16 KB ELF aligned) APK Builder
 # Target environment: Google Colab / Ubuntu Linux x86_64 (do NOT run on 4 GB Windows PCs).
 # Usage:
 #   bash scripts/build_apk_colab.sh [--dry-run] [--output-dir /content/drive/MyDrive/MiLLM-Box]
@@ -78,7 +78,7 @@ ensure_node20() {
   if [[ "${need_install}" -eq 1 ]]; then
     log_info "Instalando Node.js 20 LTS..."
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '[DRY-RUN] curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs\n'
+      printf '[DRY-RUN] curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs\n'
     else
       curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
       apt-get install -y nodejs
@@ -89,12 +89,12 @@ ensure_node20() {
 }
 
 ensure_jdk17() {
-  if command -v java >/dev/null 2>&1 && java -version 2>&1 | grep -q '"17\.'; then
-    log_info "JDK 17 ya instalado."
+  if command -v java >/dev/null 2>&1 && java -version 2>&1 | grep -q '"17\.' && command -v ninja >/dev/null 2>&1; then
+    log_info "JDK 17 y ninja-build ya instalados."
   else
-    log_info "Instalando OpenJDK 17..."
+    log_info "Instalando OpenJDK 17 y herramientas nativas (ninja-build, unzip, curl)..."
     run_cmd apt-get update -qq
-    run_cmd apt-get install -y -qq openjdk-17-jdk unzip curl
+    run_cmd apt-get install -y -qq openjdk-17-jdk ninja-build unzip curl
   fi
 
   if [[ -d "/usr/lib/jvm/java-17-openjdk-amd64" ]]; then
@@ -155,6 +155,7 @@ ensure_icon_assets() {
   log_info "Generando assets PNG desde MiLLM-box.icon.jpeg con Python Pillow..."
   run_cmd mkdir -p "${PROJECT_ROOT}/assets"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
+    python3 -c "import PIL" >/dev/null 2>&1 || python3 -m pip install --quiet Pillow
     python3 -c "
 from PIL import Image
 src = Image.open('${PROJECT_ROOT}/MiLLM-box.icon.jpeg').convert('RGBA')
@@ -275,7 +276,7 @@ verify_16kb_alignment() {
 
 main() {
   parse_args "$@"
-  log_info "Proyecto MiLLM-Box: ${PROJECT_ROOT}"
+  log_info "Proyecto MiLLM-Box v1.2.0: ${PROJECT_ROOT}"
   log_info "Directorio de salida APK: ${OUTPUT_DIR}"
 
   ensure_node20
@@ -286,19 +287,20 @@ main() {
   cd "${PROJECT_ROOT}"
   export CI=1
 
-  log_info "Instalando dependencias npm..."
+  log_info "Instalando dependencias npm (--legacy-peer-deps)..."
   if [[ -f "${PROJECT_ROOT}/package-lock.json" ]]; then
     run_cmd npm ci --legacy-peer-deps
   else
-    run_cmd npm install --legacy-peer-deps
+    run_cmd npm install --legacy-peer-deps --no-audit --no-fund
   fi
 
-  log_info "Verificando configuraciones JS y TypeScript strict..."
+  log_info "Verificando configuraciones JS, tests de contratos v1.2.0 y TypeScript strict..."
   run_cmd npm run check:configs
+  run_cmd npm test
   run_cmd npx tsc --noEmit
 
-  log_info "Ejecutando Expo Prebuild limpio para Android..."
-  run_cmd npx expo prebuild --platform android --clean
+  log_info "Ejecutando Expo Prebuild limpio para Android (--no-install para preservar legacy-peer-deps)..."
+  run_cmd npx expo prebuild --platform android --clean --no-install
 
   configure_release_signing
 
@@ -319,8 +321,8 @@ main() {
     cp -f "${built_apk}" "${final_apk}"
     (cd "${OUTPUT_DIR}" && sha256sum "$(basename "${final_apk}")" > SHA256SUMS.txt)
     verify_16kb_alignment "${final_apk}"
-    log_info "APK listo: ${final_apk} ($(du -h "${final_apk}" | cut -f1))"
-    log_info "SHA-256: $(cat "${OUTPUT_DIR}/SHA256SUMS.txt")"
+    log_info "APK v1.2.0 listo: ${final_apk} ($(du -h "${final_apk}" | cut -f1))"
+    log_info "SHA-256 del APK: $(cat "${OUTPUT_DIR}/SHA256SUMS.txt")"
   else
     printf '[DRY-RUN] Copiaría %s -> %s y generaría SHA256SUMS.txt\n' "${built_apk}" "${final_apk}"
   fi

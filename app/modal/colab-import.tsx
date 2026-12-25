@@ -128,7 +128,11 @@ export default function ColabImportModal() {
       {/* Mode Switcher */}
       <View
         className="flex-row rounded-xl p-1"
-        style={{ backgroundColor: COLORS.bgSurface, borderWidth: 1, borderColor: COLORS.borderSubtle }}
+        style={{
+          backgroundColor: COLORS.bgSurface,
+          borderWidth: 1,
+          borderColor: COLORS.borderSubtle,
+        }}
       >
         <Pressable
           onPress={() => {
@@ -164,7 +168,10 @@ export default function ColabImportModal() {
 
       {/* QR Scanner View */}
       {mode === 'qr' && !pendingImport ? (
-        <View className="mt-4 overflow-hidden rounded-2xl" style={{ backgroundColor: COLORS.bgSurface }}>
+        <View
+          className="mt-4 overflow-hidden rounded-2xl"
+          style={{ backgroundColor: COLORS.bgSurface }}
+        >
           {!permission ? (
             <View className="items-center p-8">
               <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
@@ -184,8 +191,8 @@ export default function ColabImportModal() {
                 className="mt-1 text-center text-xs leading-5"
                 style={{ color: COLORS.textSecondary }}
               >
-                MiLLM-Box usa la cámara exclusivamente para escanear códigos QR de Google Colab Live
-                y MiLLM Studio.
+                MiLLM-Box usa la cámara para escanear códigos QR de Google Colab Live / MiLLM Studio
+                y tomar fotos en modelos con visión.
               </Text>
               <Pressable
                 onPress={() => void requestPermission()}
@@ -205,10 +212,7 @@ export default function ColabImportModal() {
                 barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
                 onBarcodeScanned={handleBarcodeScanned}
               />
-              <View
-                className="px-3 py-2"
-                style={{ backgroundColor: 'rgba(11, 14, 20, 0.85)' }}
-              >
+              <View className="px-3 py-2" style={{ backgroundColor: 'rgba(11, 14, 20, 0.85)' }}>
                 <Text className="text-center text-xs" style={{ color: COLORS.textPrimary }}>
                   Apunta al código QR generado por la celda Colab Live de MiLLM Studio.
                 </Text>
@@ -248,7 +252,7 @@ export default function ColabImportModal() {
             style={{ backgroundColor: COLORS.accentCyan }}
           >
             <Text className="text-xs font-bold" style={{ color: COLORS.bgPrimary }}>
-              Validar enlace (HTTPS + SHA-256)
+              Validar enlace HTTPS
             </Text>
           </Pressable>
         </View>
@@ -303,7 +307,7 @@ export default function ColabImportModal() {
           <View className="flex-row items-center">
             <ShieldCheck size={18} color={COLORS.statusGreen} />
             <Text className="ml-2 text-sm font-bold" style={{ color: COLORS.textPrimary }}>
-              Confirmar descarga verificada
+              Confirmar descarga HTTPS rápida
             </Text>
           </View>
 
@@ -339,7 +343,10 @@ export default function ColabImportModal() {
               </Text>
               <Text className="text-xs font-mono" style={{ color: COLORS.textPrimary }}>
                 {pendingImport.sizeBytes > 0
-                  ? `${formatBytes(pendingImport.sizeBytes)} (${(pendingImport.sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+                  ? `${formatBytes(pendingImport.sizeBytes)} (${(
+                      pendingImport.sizeBytes /
+                      (1024 * 1024)
+                    ).toFixed(1)} MB)`
                   : 'Tamaño detectado al bajar'}{' '}
                 · {pendingImport.quant}
               </Text>
@@ -356,17 +363,10 @@ export default function ColabImportModal() {
 
             <View className="flex-row justify-between">
               <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
-                Integridad SHA-256:
+                Validación GGUF:
               </Text>
-              <Text
-                className="text-xs font-mono"
-                style={{
-                  color: pendingImport.sha256 ? COLORS.statusGreen : COLORS.statusYellow,
-                }}
-              >
-                {pendingImport.sha256
-                  ? `${pendingImport.sha256.slice(0, 14)}… (verificado)`
-                  : 'Sin hash en enlace'}
+              <Text className="text-xs font-mono" style={{ color: COLORS.statusGreen }}>
+                Cabecera binaria instantánea
               </Text>
             </View>
           </View>

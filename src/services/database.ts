@@ -17,6 +17,7 @@ export interface ModelRow {
   quant: string | null;
   file_path: string | null;
   mmproj_path: string | null;
+  mmproj_size_bytes?: number;
   size_bytes: number;
   sha256: string | null;
   chat_template: string;
@@ -63,7 +64,7 @@ export interface BenchmarkRow {
 }
 
 const DB_NAME = 'millm_box.db';
-const LATEST_SCHEMA_VERSION = 1;
+const LATEST_SCHEMA_VERSION = 2;
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -76,7 +77,7 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
   const currentVersion = versionRow?.user_version ?? 0;
 
   if (currentVersion < 1) {
-    // Exact 6 tables defined in SPEC §8
+    // Exact 6 tables defined in SPEC §8 (+ mmproj_size_bytes)
     await db.execAsync(`
       CREATE TABLE IF NOT EXISTS models (
         id TEXT PRIMARY KEY,
@@ -86,9 +87,10 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
         quant TEXT,
         file_path TEXT,
         mmproj_path TEXT,
+        mmproj_size_bytes INTEGER DEFAULT 0,
         size_bytes INTEGER DEFAULT 0,
         sha256 TEXT,
-        chat_template TEXT DEFAULT 'chatml',
+        chat_template TEXT DEFAULT 'auto',
         recommended_params_json TEXT,
         created_at INTEGER NOT NULL
       );
@@ -143,6 +145,16 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     `);
 
     await seedDefaultProfiles(db);
+  }
+
+  if (currentVersion < 2) {
+    const cols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(models);');
+    const hasMmprojSize = cols.some((c) => c.name === 'mmproj_size_bytes');
+    if (!hasMmprojSize) {
+      await db.execAsync(
+        'ALTER TABLE models ADD COLUMN mmproj_size_bytes INTEGER DEFAULT 0;'
+      );
+    }
     await db.execAsync(`PRAGMA user_version = ${LATEST_SCHEMA_VERSION};`);
   }
 }
@@ -238,9 +250,9 @@ export async function upsertModel(model: ModelRow): Promise<void> {
   const db = await getDb();
   await db.runAsync(
     `INSERT INTO models (
-      id, name, version, origin, quant, file_path, mmproj_path,
+      id, name, version, origin, quant, file_path, mmproj_path, mmproj_size_bytes,
       size_bytes, sha256, chat_template, recommended_params_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       name = excluded.name,
       version = excluded.version,
@@ -248,6 +260,7 @@ export async function upsertModel(model: ModelRow): Promise<void> {
       quant = excluded.quant,
       file_path = excluded.file_path,
       mmproj_path = excluded.mmproj_path,
+      mmproj_size_bytes = excluded.mmproj_size_bytes,
       size_bytes = excluded.size_bytes,
       sha256 = excluded.sha256,
       chat_template = excluded.chat_template,
@@ -259,6 +272,7 @@ export async function upsertModel(model: ModelRow): Promise<void> {
     model.quant,
     model.file_path,
     model.mmproj_path,
+    model.mmproj_size_bytes ?? 0,
     model.size_bytes,
     model.sha256,
     model.chat_template,
@@ -272,9 +286,23 @@ export async function updateModelParams(id: string, paramsJson: string): Promise
   await db.runAsync('UPDATE models SET recommended_params_json = ? WHERE id = ?;', paramsJson, id);
 }
 
-export async function updateModelMmproj(id: string, mmprojPath: string | null): Promise<void> {
+export async function updateModelChatTemplate(id: string, chatTemplate: string): Promise<void> {
   const db = await getDb();
-  await db.runAsync('UPDATE models SET mmproj_path = ? WHERE id = ?;', mmprojPath, id);
+  await db.runAsync('UPDATE models SET chat_template = ? WHERE id = ?;', chatTemplate, id);
+}
+
+export async function updateModelMmproj(
+  id: string,
+  mmprojPath: string | null,
+  mmprojSizeBytes = 0
+): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    'UPDATE models SET mmproj_path = ?, mmproj_size_bytes = ? WHERE id = ?;',
+    mmprojPath,
+    mmprojSizeBytes,
+    id
+  );
 }
 
 export async function deleteModelRow(id: string): Promise<void> {
@@ -370,6 +398,11 @@ export async function insertMessage(message: MessageRow): Promise<void> {
     message.ttft_ms,
     message.created_at
   );
+}
+
+export async function deleteMessageRow(messageId: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM messages WHERE id = ?;', messageId);
 }
 
 export async function deleteMessagesForConversation(conversationId: string): Promise<void> {

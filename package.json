@@ -1,13 +1,14 @@
 {
   "name": "millm-box",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "main": "expo-router/entry",
   "private": true,
   "scripts": {
     "start": "expo start --dev-client",
     "android": "expo run:android",
-    "prebuild:android": "expo prebuild --platform android --clean",
+    "prebuild:android": "expo prebuild --platform android --clean --no-install",
     "typecheck": "tsc --noEmit",
+    "test": "node scripts/verify_v120.mjs",
     "check:configs": "node --check plugins/withMillmBoxAndroid.js && node --check babel.config.js && node --check metro.config.js && node --check tailwind.config.js"
   },
   "dependencies": {

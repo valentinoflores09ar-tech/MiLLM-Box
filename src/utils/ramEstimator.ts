@@ -25,6 +25,7 @@ const BYTES_PER_GB = 1024 * 1024 * 1024;
 
 /**
  * SPEC §5 KV cache memory overhead in GB.
+ * - n_ctx <= 1024: 0.08 GB (q8_0: 0.05 GB, q4_0: 0.03 GB)
  * - n_ctx <= 2048: 0.15 GB (q8_0: 0.08 GB, q4_0: 0.05 GB)
  * - n_ctx == 4096: 0.30 GB (q8_0: 0.16 GB, q4_0: 0.09 GB)
  * - n_ctx >= 8192: 0.60 GB (q8_0: 0.32 GB, q4_0: 0.18 GB)
@@ -40,6 +41,11 @@ export function computeKvOverheadGb(
     (cacheTypeK === 'q8_0' || cacheTypeK === 'q4_0') &&
     (cacheTypeV === 'q8_0' || cacheTypeV === 'q4_0');
 
+  if (nCtx <= 1024) {
+    if (isQ4) return 0.03;
+    if (isQ8) return 0.05;
+    return 0.08;
+  }
   if (nCtx <= 2048) {
     if (isQ4) return 0.05;
     if (isQ8) return 0.08;
@@ -55,13 +61,52 @@ export function computeKvOverheadGb(
   return 0.60;
 }
 
+function buildSmartSuggestion(
+  status: 'tight' | 'danger',
+  currentCtx: number,
+  currentK: GenerationParams['cache_type_k'],
+  currentV: GenerationParams['cache_type_v'],
+  currentOverhead: number
+): RamEstimate['suggestedParams'] {
+  const candidates: Array<NonNullable<RamEstimate['suggestedParams']>> =
+    status === 'tight'
+      ? [
+          { n_ctx: 2048, cache_type_k: 'q8_0', cache_type_v: 'q8_0' },
+          { n_ctx: 2048, cache_type_k: 'q4_0', cache_type_v: 'q4_0' },
+          { n_ctx: 1024, cache_type_k: 'q4_0', cache_type_v: 'q4_0' },
+        ]
+      : [
+          { n_ctx: 2048, cache_type_k: 'q4_0', cache_type_v: 'q4_0' },
+          { n_ctx: 1024, cache_type_k: 'q4_0', cache_type_v: 'q4_0' },
+        ];
+
+  for (const cand of candidates) {
+    const sameAlready =
+      currentCtx === cand.n_ctx &&
+      currentK === cand.cache_type_k &&
+      currentV === cand.cache_type_v;
+    if (sameAlready) continue;
+
+    const candOverhead = computeKvOverheadGb(
+      cand.n_ctx,
+      cand.cache_type_k,
+      cand.cache_type_v
+    );
+    if (candOverhead < currentOverhead) {
+      return cand;
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Exact SPEC §5 RAM Traffic Light estimator:
- *   RAM_estimada_GB = (gguf_size_GB * 1.22) + overhead_kv_gb + 0.35
+ *   RAM_estimada_GB = ((gguf_size_GB + mmproj_size_GB) * 1.22) + overhead_kv_gb + 0.35
  *
  * Thresholds over allocatable/available RAM:
  * - optimal (green):  ratio < 0.60
- * - tight   (yellow): 0.60 <= ratio <= 0.82 (suggests Auto-ajustar: n_ctx 2048, q8_0)
+ * - tight   (yellow): 0.60 <= ratio <= 0.82 (suggests Auto-ajustar that genuinely lowers RAM)
  * - danger  (red):    ratio > 0.82 (OOM warning; allows download/load at user's risk)
  */
 export function estimateModelRam(
@@ -98,11 +143,7 @@ export function estimateModelRam(
       availableRamGb: Number(safeAvailableGb.toFixed(2)),
       ratio,
       status: 'tight',
-      suggestedParams: {
-        n_ctx: 2048,
-        cache_type_k: 'q8_0',
-        cache_type_v: 'q8_0',
-      },
+      suggestedParams: buildSmartSuggestion('tight', nCtx, cacheK, cacheV, overheadKvGb),
     };
   }
 
@@ -111,11 +152,7 @@ export function estimateModelRam(
     availableRamGb: Number(safeAvailableGb.toFixed(2)),
     ratio,
     status: 'danger',
-    suggestedParams: {
-      n_ctx: 2048,
-      cache_type_k: 'q4_0',
-      cache_type_v: 'q4_0',
-    },
+    suggestedParams: buildSmartSuggestion('danger', nCtx, cacheK, cacheV, overheadKvGb),
   };
 }
 

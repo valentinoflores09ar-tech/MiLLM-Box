@@ -15,6 +15,7 @@ export interface HfFilterChip {
   id: HfFilterChipId;
   label: string;
   queryHint: string;
+  combineKeyword?: string;
 }
 
 /**
@@ -24,10 +25,15 @@ export const HF_FILTER_CHIPS: HfFilterChip[] = [
   { id: 'all', label: 'Todos', queryHint: '' },
   { id: 'under-1gb', label: '< 1 GB', queryHint: 'Qwen2.5-0.5B' },
   { id: '1-2gb', label: '1–2 GB', queryHint: 'Llama-3.2-1B' },
-  { id: 'vision', label: 'Visión (VL)', queryHint: 'Qwen2.5-VL' },
-  { id: 'code', label: 'Código', queryHint: 'Qwen2.5-Coder' },
-  { id: 'thinking', label: 'Thinking', queryHint: 'DeepSeek-R1-Distill' },
-  { id: 'uncensored', label: 'Uncensored / Abliterated', queryHint: 'abliterated' },
+  { id: 'vision', label: 'Visión (VL)', queryHint: 'Qwen2.5-VL', combineKeyword: 'VL' },
+  { id: 'code', label: 'Código', queryHint: 'Qwen2.5-Coder', combineKeyword: 'Coder' },
+  { id: 'thinking', label: 'Thinking', queryHint: 'DeepSeek-R1-Distill', combineKeyword: 'R1' },
+  {
+    id: 'uncensored',
+    label: 'Uncensored / Abliterated',
+    queryHint: 'abliterated',
+    combineKeyword: 'abliterated',
+  },
 ];
 
 export const STARTER_HF_REPOS: Array<{ repoId: string; label: string; sizeHint: string }> = [
@@ -83,6 +89,43 @@ interface HfApiTreeEntry {
   };
 }
 
+const BYTES_PER_GB = 1024 * 1024 * 1024;
+
+export function buildEffectiveHfQuery(rawQuery: string, chip: HfFilterChipId): string {
+  const chipObj = HF_FILTER_CHIPS.find((c) => c.id === chip);
+  const trimmed = rawQuery.trim();
+
+  if (!trimmed) {
+    return chipObj && chipObj.id !== 'all' ? chipObj.queryHint : 'Qwen2.5-0.5B';
+  }
+
+  if (!chipObj || chipObj.id === 'all') {
+    return trimmed;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (chipObj.combineKeyword && !lower.includes(chipObj.combineKeyword.toLowerCase())) {
+    return `${trimmed} ${chipObj.combineKeyword}`;
+  }
+
+  return trimmed;
+}
+
+export function filterGgufFilesByChip(
+  files: HfGgufFile[],
+  chip: HfFilterChipId
+): HfGgufFile[] {
+  if (chip === 'under-1gb') {
+    return files.filter((f) => f.sizeBytes > 0 && f.sizeBytes < BYTES_PER_GB);
+  }
+  if (chip === '1-2gb') {
+    return files.filter(
+      (f) => f.sizeBytes >= BYTES_PER_GB && f.sizeBytes <= 2 * BYTES_PER_GB
+    );
+  }
+  return files;
+}
+
 async function buildHfHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -102,10 +145,7 @@ export async function searchHuggingFaceGguf(
   rawQuery: string,
   chip: HfFilterChipId = 'all'
 ): Promise<HfModelSummary[]> {
-  const chipObj = HF_FILTER_CHIPS.find((c) => c.id === chip);
-  const trimmedQuery = rawQuery.trim();
-  const effectiveQuery =
-    trimmedQuery || (chipObj && chipObj.id !== 'all' ? chipObj.queryHint : 'Qwen2.5-0.5B');
+  const effectiveQuery = buildEffectiveHfQuery(rawQuery, chip);
 
   const url =
     `https://huggingface.co/api/models?search=${encodeURIComponent(effectiveQuery)}` +
@@ -145,11 +185,11 @@ export async function searchHuggingFaceGguf(
  * SPEC §6:
  * GET https://huggingface.co/api/models/{repo_id}/tree/main
  * Filters `.gguf` files, detects `mmproj` vision projectors automatically,
- * extracts exact `size` and `lfs.oid` (SHA-256), and constructs resolve/main URLs.
+ * extracts exact `size` and `lfs.oid`, and returns the full unfiltered list
+ * so the UI can switch size chips dynamically without losing cached files.
  */
 export async function inspectHuggingFaceRepo(
-  repoId: string,
-  sizeChipFilter: HfFilterChipId = 'all'
+  repoId: string
 ): Promise<HfRepoInspectResult> {
   const safeRepoId = repoId.trim();
   const encodedRepo = safeRepoId
@@ -207,18 +247,9 @@ export async function inspectHuggingFaceRepo(
     .filter((f) => f.isMmproj)
     .sort((a, b) => a.sizeBytes - b.sizeBytes);
 
-  let ggufFiles = allGguf
+  const ggufFiles = allGguf
     .filter((f) => !f.isMmproj)
     .sort((a, b) => a.sizeBytes - b.sizeBytes);
-
-  const GB = 1024 * 1024 * 1024;
-  if (sizeChipFilter === 'under-1gb') {
-    const filtered = ggufFiles.filter((f) => f.sizeBytes > 0 && f.sizeBytes < GB);
-    if (filtered.length > 0) ggufFiles = filtered;
-  } else if (sizeChipFilter === '1-2gb') {
-    const filtered = ggufFiles.filter((f) => f.sizeBytes >= GB && f.sizeBytes <= 2 * GB);
-    if (filtered.length > 0) ggufFiles = filtered;
-  }
 
   // Prefer F16/Q8 mmproj projector when present
   const recommendedMmproj =

@@ -1,101 +1,57 @@
-# MiLLM-Box
+# MiLLM-Box (`v1.2.0`)
 
-**Aplicación móvil ejecutora oficial de [MiLLM Studio](https://millm-studio-web.web.app)** para correr modelos de lenguaje locales en formato **GGUF** en Android (Android 10 a Android 16, `arm64-v8a`), conectada de forma nativa con **MiLLM Studio**, **Google Colab Live QR** y **Hugging Face Hub**.
+**Aplicación móvil ejecutora oficial de [MiLLM Studio](https://millm-studio-web.web.app)** para correr modelos de lenguaje locales en formato **GGUF** en Android (Android 8.0 a Android 16, `arm64-v8a`), conectada de forma nativa con **MiLLM Studio**, **Google Colab Live QR** y **Hugging Face Hub**.
 
-> Especificación técnica maestra completa: [`docs/MILLM_BOX_SPEC.md`](docs/MILLM_BOX_SPEC.md)
+> Especificación técnica maestra: [`docs/MILLM_BOX_SPEC.md`](docs/MILLM_BOX_SPEC.md) · Bitácora Obsidian & Handoff Colab: [`MILLM_BOX_v1.2.0_OBSIDIAN.md`](MILLM_BOX_v1.2.0_OBSIDIAN.md)
 
 ---
 
-## Características (Fases 1 a 4 completas)
+## Características (`v1.2.0` — Fases 1 a 4 auditadas y pulidas)
 
-- **Motor nativo GGUF (`llama.rn` / `llama.cpp`)** — `use_mmap: true`, `use_mlock: false`, descarga obligatoria de RAM (`unload()`) antes de montar otro modelo, KV Cache cuantizado (`f16` / `q8_0` / `q4_0`), cancelación inmediata (`stopCompletion`) y métricas reales por respuesta (`tok/s`, `TTFT`, `RAM MB`).
-- **Compatibilidad universal Android 10–16 (API 26–36) y 4 GB a 16+ GB RAM:**
-  - `package`: `com.millm.box` · Deep Link Scheme: `millmbox://`
-  - `minSdkVersion: 26`, `compileSdkVersion: 35`, `targetSdkVersion: 35`, `abiFilters: ["arm64-v8a"]`
-  - Plugin nativo [`plugins/withMillmBoxAndroid.js`](plugins/withMillmBoxAndroid.js): `android:largeHeap="true"`, alineación **ELF 16 KB** (`-Wl,-z,max-page-size=16384` + `useLegacyPackaging = false` para Android 15/16), `FOREGROUND_SERVICE_DATA_SYNC` + `foregroundServiceType="dataSync"` (Android 14–16), `POST_NOTIFICATIONS` (Android 13+), `SafeAreaProvider` edge-to-edge y adaptación automática de `n_ctx`/`n_threads`/KV cache según la RAM del teléfono.
-- **Semáforo de RAM (`src/utils/ramEstimator.ts`)** — Fórmula exacta `RAM = (gguf_GB * 1.22) + overhead_kv + 0.35` con estados **Óptimo (`<60%`)**, **Ajustado (`60–82%` + Auto-ajustar)** y **Riesgo OOM (`>82%`)**.
+- **Motor nativo GGUF (`llama.rn` / `llama.cpp`)** — `use_mmap: true`, `use_mlock: false`, mutex de ciclo de vida con descarga obligatoria de RAM (`unload()` + `releaseMultimodal()`) antes de montar otro modelo, modo **`auto` (plantilla Jinja embebida del GGUF)** + plantilla exacta **`millm`** sincronizada 1:1 con `MiLLM-Studio` (`<|system|>`, `<|user|>`, `<|assistant|>...<|end|>` y `<|eos|>`), KV Cache cuantizado (`f16` / `q8_0` / `q4_0`), cancelación inmediata (`stopCompletion`) y métricas reales por respuesta (`tok/s`, `TTFT`, `RAM MB`).
+- **Descargas rápidas sin bloqueo post-descarga:**
+  - Validación **O(1) instantánea (~2 ms)** de cabecera binaria `"GGUF"` (v2/v3) y tamaño al completar cada descarga o importación (sin escaneos SHA-256 lentos en JS que bloqueen el teléfono).
+  - **Pausa y reanudación persistida en SQLite (`sync_meta`)** para sobrevivir cierres de la app en segundo plano + verificación previa de espacio libre en disco.
+  - **Importación local `.gguf` / `mmproj` sin duplicar GB en caché** (`moveAsync` directo desde `cacheDirectory` con limpieza garantizada).
+- **Compatibilidad universal Android (API 26–36) y 4 GB a 16+ GB RAM:**
+  - `package`: `com.millm.box` · `version: 1.2.0` (`versionCode: 4`) · Deep Link Scheme: `millmbox://`
+  - Plugin nativo [`plugins/withMillmBoxAndroid.js`](plugins/withMillmBoxAndroid.js): `android:largeHeap="true"`, alineación **ELF 16 KB** (`-Wl,-z,max-page-size=16384` + `useLegacyPackaging = false` para Android 15/16) y `SafeAreaProvider` edge-to-edge.
+- **Semáforo de RAM en vivo (`src/utils/ramEstimator.ts`)** — Fórmula `RAM = ((gguf_GB + mmproj_GB) * 1.22) + overhead_kv + 0.35` con refresco real de RAM libre, peso real de `mmproj` local y botón **Auto-ajustar** inteligente (`optimal < 60%`, `tight 60–82%`, `danger > 82%`).
 - **Hub Dual (`app/(tabs)/explore.tsx`):**
-  - **MiLLM Studio:** sincroniza `https://millm-studio-web.web.app/catalog.json` con cabecera `If-None-Match` (ETag 304), caché offline en SQLite y badge **Actualizar** comparando `version` y `sha256`.
-  - **Hugging Face Hub:** búsqueda `filter=gguf`, inspección de `tree/main`, detección automática de proyectores de visión **`mmproj`**, tamaño exacto + `lfs.oid` SHA-256 y los 6 chips de filtro rápido (`< 1 GB`, `1–2 GB`, `Visión (VL)`, `Código`, `Thinking`, `Uncensored / Abliterated`).
-- **Colab Live QR & Seguridad (`app/modal/colab-import.tsx`, `src/sync/`):**
-  - Escáner QR para `millmbox://import?...` y deep links `millmbox://catalog?modelId=...&quant=...`.
-  - **Solo HTTPS** (rechaza cualquier URL `http://` o esquema inseguro), modal obligatorio de confirmación (nombre, dominio, MB, Semáforo RAM, SHA-256) y verificación **SHA-256 en streaming por bloques de 1 MB** que elimina automáticamente archivos corruptos.
-- **Funciones diferenciales:**
-  - **Visión automática (`mmproj`)** al detectar proyector VL.
-  - **RAG local offline (`src/engine/ragParser.ts`)** para adjuntar `.txt`, `.md`, `.json`, `.py`, `.ts`, `.rs` (chunks de ~500 palabras con selección por relevancia).
-  - **APIs Remotas (BYOK) + `millm.exe` LAN (`src/engine/remoteApi.ts`)** para OpenAI, Gemini, DeepSeek, endpoints compatibles y tu PC local con `millm.exe serve --allow-lan`, guardando llaves exclusivamente en `expo-secure-store`.
-  - **Laboratorio (`app/(tabs)/lab.tsx`):** Perfiles/Modos, Benchmark estándar de 128 tokens guardado en SQLite y **Comparador A/B secuencial** (`app/modal/compare-ab.tsx`).
+  - **MiLLM Studio:** sincroniza `https://millm-studio-web.web.app/catalog.json` con `If-None-Match` (ETag 304), caché offline en SQLite, deep links con variante `quant` y badge **Actualizar**.
+  - **Hugging Face Hub:** búsqueda combinada (`texto` + 6 chips: `< 1 GB`, `1–2 GB`, `Visión (VL)`, `Código`, `Thinking`, `Uncensored / Abliterated`), detección automática de `mmproj` y filtrado dinámico honesto por tamaño.
+- **Chat fluido, Cámara Multimodal y Laboratorio:**
+  - **Streaming suavizado (~45 ms)** sin tirones en teléfonos de 4 GB RAM, **Selector Rápido de Modelo** sin salir del Chat, botón **Regenerar** y renombrado de conversaciones.
+  - **Visión (`mmproj`) con Cámara + Galería** (`expo-camera` integrado directo en el compositor del Chat).
+  - **RAG local offline (`src/engine/ragParser.ts`)** para adjuntar `.txt`, `.md`, `.json`, `.py`, `.ts`, `.rs` (chunks de ~500 palabras).
+  - **APIs Remotas (BYOK) + `millm.exe` LAN (`src/engine/remoteApi.ts`)** compatible con `millm.exe keygen` + `millm.exe serve --allow-lan`, OpenAI, Gemini, DeepSeek y endpoints custom (`expo-secure-store`).
+  - **Laboratorio (`app/(tabs)/lab.tsx`):** Perfiles creables/editables con `default_model_id`, Benchmark estándar de 128 tokens con nombres legibles y **Comparador A/B secuencial** (`app/modal/compare-ab.tsx`).
 
 ---
 
-## Compilación de APK Release en la Nube (Sin Android SDK local)
+## Verificación rápida en PC local (sin consumir RAM de Android SDK)
 
-### Opción 1: Google Colab (Linux x86_64)
-Sube el repositorio (o clónalo en Colab) y ejecuta:
+```bash
+npm run check:configs
+npm test
+```
+
+*(Ejecuta 9 suites de verificación sobre los módulos TypeScript reales en `< 1 s` sin requerir JDK ni Android SDK en PCs de 4 GB RAM).*
+
+---
+
+## Compilación de APK Release en la Nube (Google Colab / GitHub Actions)
+
+### Opción 1: Google Colab (Linux x86_64 — recomendado)
+Sube el repositorio (o clónalo en Colab / usa `MiLLM_Build_All_Colab.ipynb`) y ejecuta:
 
 ```bash
 bash scripts/build_apk_colab.sh --output-dir /content/drive/MyDrive/MiLLM-Box
 ```
 
-El script instala Node 20, OpenJDK 17, Android SDK 35, NDK `27.1.12297006` (16 KB ELF), valida TypeScript (`tsc --noEmit`), corre `npx expo prebuild --platform android --clean`, firma el APK release y genera:
+El script instala Node 20, OpenJDK 17, `ninja-build`, Android SDK 35, NDK `27.1.12297006` (16 KB ELF), valida configs + `npm test` + `npx tsc --noEmit`, ejecuta `npx expo prebuild --platform android --clean --no-install`, firma el APK release y genera:
 - `MiLLM-Box-arm64-v8a-release.apk`
 - `SHA256SUMS.txt`
 
 ### Opción 2: GitHub Actions (`ubuntu-latest`)
-El workflow [`.github/workflows/build-android-apk.yml`](.github/workflows/build-android-apk.yml) compila automáticamente el APK firmado en cada push a `main`, Pull Request, ejecución manual (`workflow_dispatch`) o tag `v*` (publicando GitHub Release).
-
-Secretos opcionales en GitHub Actions para firma de producción (si no están definidos, genera un keystore temporal para pruebas/sideloading):
-- `ANDROID_KEYSTORE_BASE64`
-- `MILLM_KEYSTORE_PASSWORD`
-- `MILLM_KEY_ALIAS`
-- `MILLM_KEY_PASSWORD`
-
----
-
-## Estructura del Proyecto
-
-```text
-MiLLM-Box/
-├── app/
-│   ├── _layout.tsx                 # SafeAreaProvider + SQLite + Deep Link listener
-│   ├── index.tsx                   # Redirect -> /(tabs)/chat
-│   ├── (tabs)/
-│   │   ├── _layout.tsx             # 4 tabs AMOLED edge-to-edge
-│   │   ├── chat.tsx                # Chat streaming, Markdown, <think>, RAG, Visión
-│   │   ├── explore.tsx             # Hub dual: MiLLM Studio (ETag) + Hugging Face
-│   │   ├── models.tsx              # Biblioteca GGUF local, RAM, mmproj, descargas
-│   │   └── lab.tsx                 # Perfiles, BYOK/LAN, Benchmark 128 tok, A/B
-│   └── modal/
-│       ├── model-settings.tsx      # n_ctx, threads, temp, KV cache + RAM live
-│       ├── colab-import.tsx        # Escáner QR Colab Live + confirmación segura
-│       └── compare-ab.tsx          # Comparador A/B secuencial
-├── plugins/
-│   └── withMillmBoxAndroid.js      # Plugin Android 10-16 (largeHeap, 16KB ELF, dataSync)
-├── scripts/
-│   └── build_apk_colab.sh          # Script turnkey para compilar APK en Google Colab
-├── src/
-│   ├── constants/theme.ts          # Paleta AMOLED oficial
-│   ├── engine/                     # types, localLlama (llama.rn), remoteApi, ragParser
-│   ├── sync/                       # types, studioCatalog (ETag), deepLinkHandler, integrity
-│   ├── services/                   # database (6 tablas SQLite), huggingface, downloadManager
-│   ├── utils/                      # hardware, ramEstimator, chatTemplates
-│   ├── store/                      # useSettingsStore, useModelStore, useChatStore
-│   └── components/                 # RamBadge, MessageBubble, DownloadProgress
-├── docs/MILLM_BOX_SPEC.md          # Especificación maestra
-└── .github/workflows/build-android-apk.yml
-```
-
-## Paleta Oficial AMOLED
-
-| Token | Hex |
-|---|---|
-| `bg-primary` | `#0B0E14` |
-| `bg-surface` | `#151A23` |
-| `bg-elevated` | `#1E2532` |
-| `accent-cyan` | `#00E5FF` |
-| `accent-orange` | `#FF6B2B` |
-| `text-primary` | `#F3F6FA` |
-| `text-secondary` | `#94A3B8` |
-| `status-green` | `#22C55E` |
-| `status-yellow` | `#F59E0B` |
-| `status-red` | `#EF4444` |
+El workflow [`.github/workflows/build-android-apk.yml`](.github/workflows/build-android-apk.yml) compila automáticamente el APK firmado en cada push a `main`, Pull Request, ejecución manual (`workflow_dispatch`) o tag `v*`.

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -11,6 +11,7 @@ import {
 import { useRouter } from 'expo-router';
 import {
   CheckCircle2,
+  Edit3,
   Gauge,
   GitCompare,
   KeyRound,
@@ -23,7 +24,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../../src/constants/theme';
 import { localLlamaEngine } from '../../src/engine/localLlama';
 import type { RemoteProviderId } from '../../src/engine/types';
-import { listBenchmarks, type BenchmarkRow } from '../../src/services/database';
+import {
+  listBenchmarks,
+  type BenchmarkRow,
+  type ProfileRow,
+} from '../../src/services/database';
+import { useChatStore } from '../../src/store/useChatStore';
 import { useModelStore } from '../../src/store/useModelStore';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
 
@@ -54,26 +60,58 @@ export default function LabScreen() {
   const saveApiKey = useSettingsStore((s) => s.saveApiKey);
   const saveHfAccessToken = useSettingsStore((s) => s.saveHfAccessToken);
 
+  const models = useModelStore((s) => s.models);
   const loadedKind = useModelStore((s) => s.loadedKind);
   const loadedLabel = useModelStore((s) => s.loadedLabel);
   const activateRemoteModel = useModelStore((s) => s.activateRemoteModel);
+  const activatePreferredModelId = useModelStore((s) => s.activatePreferredModelId);
 
   // Benchmark state
   const [benchmarks, setBenchmarks] = useState<BenchmarkRow[]>([]);
   const [runningBench, setRunningBench] = useState(false);
   const [benchPreview, setBenchPreview] = useState('');
 
-  // Custom profile form
-  const [showNewProfile, setShowNewProfile] = useState(false);
-  const [newProfileName, setNewProfileName] = useState('');
-  const [newProfilePrompt, setNewProfilePrompt] = useState('');
-  const [newProfileTemp, setNewProfileTemp] = useState('0.7');
+  // Profile form (Create & Edit, including preferred default_model_id per SPEC §8/§9.4)
+  const [showProfileForm, setShowProfileForm] = useState(false);
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState('');
+  const [profilePrompt, setProfilePrompt] = useState('');
+  const [profileTemp, setProfileTemp] = useState('0.7');
+  const [profileModelId, setProfileModelId] = useState<string | null>(null);
 
   // Secret inputs (never pre-filled from SecureStore for security)
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [hfTokenDraft, setHfTokenDraft] = useState('');
 
   const currentProvider = remoteProviders[activeRemoteProvider];
+
+  const modelChoices = useMemo(() => {
+    const opts: Array<{ id: string | null; label: string }> = [
+      { id: null, label: 'Sin modelo fijo' },
+    ];
+    for (const m of models) {
+      opts.push({ id: m.id, label: m.name });
+    }
+    for (const tab of PROVIDER_TABS) {
+      opts.push({ id: `remote:${tab.id}`, label: `API: ${tab.short}` });
+    }
+    return opts;
+  }, [models]);
+
+  const resolveModelDisplayName = (modelId: string | null): string => {
+    if (!modelId) return '';
+    if (modelId.startsWith('remote:')) {
+      const pid = modelId.split(':')[1] as RemoteProviderId;
+      return remoteProviders[pid]?.label ?? modelId;
+    }
+    const found = models.find((m) => m.id === modelId);
+    if (found) return found.name;
+    return modelId
+      .replace(/^hf-[^_]+_/, '')
+      .replace(/^local-\d+-[a-z0-9]+_?/i, '')
+      .replace(/_/g, ' ')
+      .slice(0, 44);
+  };
 
   const loadBenchHistory = async () => {
     const rows = await listBenchmarks(15);
@@ -91,6 +129,10 @@ export default function LabScreen() {
         'Carga primero un modelo .gguf desde la pestaña Modelos para medir el benchmark estándar de 128 tokens.'
       );
       return;
+    }
+
+    if (useChatStore.getState().isGenerating) {
+      await useChatStore.getState().stopGeneration();
     }
 
     setRunningBench(true);
@@ -114,28 +156,82 @@ export default function LabScreen() {
     }
   };
 
-  const handleCreateProfile = async () => {
-    const name = newProfileName.trim();
-    const prompt = newProfilePrompt.trim();
+  const openNewProfileForm = () => {
+    setEditingProfileId(null);
+    setProfileName('');
+    setProfilePrompt('');
+    setProfileTemp('0.7');
+    setProfileModelId(null);
+    setShowProfileForm((v) => !v || editingProfileId !== null);
+  };
+
+  const openEditProfileForm = (profile: ProfileRow) => {
+    let temp = '0.7';
+    if (profile.params_json) {
+      try {
+        const parsed = JSON.parse(profile.params_json) as { temperature?: number };
+        if (typeof parsed.temperature === 'number') {
+          temp = String(parsed.temperature);
+        }
+      } catch {
+        temp = '0.7';
+      }
+    }
+    setEditingProfileId(profile.id);
+    setProfileName(profile.name);
+    setProfilePrompt(profile.system_prompt);
+    setProfileTemp(temp);
+    setProfileModelId(profile.default_model_id);
+    setShowProfileForm(true);
+  };
+
+  const handleSaveProfileForm = async () => {
+    const name = profileName.trim();
+    const prompt = profilePrompt.trim();
     if (!name || !prompt) {
       Alert.alert('Campos requeridos', 'Ingresa nombre y System Prompt para el perfil.');
       return;
     }
-    const temp = Number.parseFloat(newProfileTemp);
+    const temp = Number.parseFloat(profileTemp.replace(',', '.'));
     const clampedTemp = Number.isFinite(temp) ? Math.min(2, Math.max(0, temp)) : 0.7;
 
+    const existing = editingProfileId
+      ? profiles.find((p) => p.id === editingProfileId)
+      : null;
+
     await saveProfile({
-      id: `profile-${Date.now()}`,
+      id: existing ? existing.id : `profile-${Date.now()}`,
       name,
       system_prompt: prompt,
-      default_model_id: null,
+      default_model_id: profileModelId,
       params_json: JSON.stringify({ temperature: clampedTemp }),
-      created_at: Date.now(),
+      created_at: existing ? existing.created_at : Date.now(),
     });
-    setNewProfileName('');
-    setNewProfilePrompt('');
-    setNewProfileTemp('0.7');
-    setShowNewProfile(false);
+    setEditingProfileId(null);
+    setProfileName('');
+    setProfilePrompt('');
+    setProfileTemp('0.7');
+    setProfileModelId(null);
+    setShowProfileForm(false);
+  };
+
+  const handleSelectProfile = async (profile: ProfileRow) => {
+    await setActiveProfile(profile.id);
+    if (profile.default_model_id) {
+      try {
+        if (useChatStore.getState().isGenerating) {
+          await useChatStore.getState().stopGeneration();
+        }
+        await activatePreferredModelId(profile.default_model_id);
+      } catch (err) {
+        Alert.alert(
+          'Perfil activado con aviso',
+          err instanceof Error
+            ? err.message
+            : 'No se pudo cargar el modelo preferido del perfil.'
+        );
+      }
+    }
   };
 
   const handleSaveProviderKey = async () => {
@@ -151,12 +247,12 @@ export default function LabScreen() {
     setActiveRemoteProvider('millm-lan');
     await updateRemoteProvider('millm-lan', {
       baseUrl: 'http://192.168.1.100:7860/v1',
-      modelName: 'millm-local',
-      requiresApiKey: false,
+      modelName: 'millm-es-150m',
+      requiresApiKey: true,
     });
     Alert.alert(
       'Preset millm.exe LAN listo',
-      'Ejecuta en tu PC: millm.exe serve --allow-lan y reemplaza 192.168.1.100 por la IP local de tu PC.'
+      'En tu PC ejecuta:\n1) millm.exe keygen (copia la clave millm_sk_... y guárdala abajo)\n2) millm.exe serve --allow-lan\nLuego reemplaza 192.168.1.100 por la IP local de tu PC.'
     );
   };
 
@@ -187,7 +283,7 @@ export default function LabScreen() {
           borderColor: 'rgba(0, 229, 255, 0.35)',
         }}
       >
-        <View className="flex-row items-center flex-1 pr-3">
+        <View className="flex-1 flex-row items-center pr-3">
           <View
             className="h-10 w-10 items-center justify-center rounded-xl"
             style={{ backgroundColor: 'rgba(0, 229, 255, 0.14)' }}
@@ -272,7 +368,7 @@ export default function LabScreen() {
                   className="flex-1 pr-2 text-xs font-medium"
                   style={{ color: COLORS.textPrimary }}
                 >
-                  {row.model_id}
+                  {resolveModelDisplayName(row.model_id)}
                 </Text>
                 <Text className="text-[11px] font-mono" style={{ color: COLORS.accentCyan }}>
                   {row.tok_per_sec.toFixed(1)} tok/s · {row.ttft_ms}ms · {row.ram_used_mb}MB
@@ -300,7 +396,7 @@ export default function LabScreen() {
             </Text>
           </View>
           <Pressable
-            onPress={() => setShowNewProfile((v) => !v)}
+            onPress={openNewProfileForm}
             className="flex-row items-center rounded-lg px-2.5 py-1"
             style={{ backgroundColor: COLORS.bgElevated }}
           >
@@ -311,42 +407,87 @@ export default function LabScreen() {
           </Pressable>
         </View>
 
-        {showNewProfile ? (
+        {showProfileForm ? (
           <View
-            className="mt-3 gap-2 rounded-xl p-3"
+            className="mt-3 gap-2.5 rounded-xl p-3"
             style={{ backgroundColor: COLORS.bgPrimary }}
           >
+            <Text className="text-xs font-bold" style={{ color: COLORS.accentCyan }}>
+              {editingProfileId ? 'Editar perfil' : 'Nuevo perfil personalizado'}
+            </Text>
             <TextInput
-              value={newProfileName}
-              onChangeText={setNewProfileName}
-              placeholder="Nombre del perfil (ej. Arquitecto Rust)"
+              value={profileName}
+              onChangeText={setProfileName}
+              placeholder="Nombre del perfil (ej. Especialista Agro / Rust)"
               placeholderTextColor={COLORS.textSecondary}
               className="rounded-lg px-3 py-2 text-xs"
               style={{ backgroundColor: COLORS.bgElevated, color: COLORS.textPrimary }}
             />
             <TextInput
-              value={newProfilePrompt}
-              onChangeText={setNewProfilePrompt}
+              value={profilePrompt}
+              onChangeText={setProfilePrompt}
               placeholder="System Prompt personalizado…"
               placeholderTextColor={COLORS.textSecondary}
               multiline
               className="min-h-[68px] rounded-lg px-3 py-2 text-xs"
               style={{ backgroundColor: COLORS.bgElevated, color: COLORS.textPrimary }}
             />
+
+            <View>
+              <Text className="mb-1.5 text-[11px]" style={{ color: COLORS.textSecondary }}>
+                Modelo preferido al activar perfil:
+              </Text>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={{ gap: 6 }}
+              >
+                {modelChoices.map((choice) => {
+                  const selected = profileModelId === choice.id;
+                  return (
+                    <Pressable
+                      key={choice.id ?? 'none'}
+                      onPress={() => setProfileModelId(choice.id)}
+                      className="rounded-full px-3 py-1.5"
+                      style={{
+                        backgroundColor: selected ? COLORS.accentOrange : COLORS.bgElevated,
+                      }}
+                    >
+                      <Text
+                        className="text-[11px] font-semibold"
+                        style={{ color: selected ? COLORS.bgPrimary : COLORS.textPrimary }}
+                      >
+                        {choice.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
             <View className="flex-row items-center gap-2">
               <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
                 Temperatura:
               </Text>
               <TextInput
-                value={newProfileTemp}
-                onChangeText={setNewProfileTemp}
+                value={profileTemp}
+                onChangeText={setProfileTemp}
                 keyboardType="decimal-pad"
                 className="w-20 rounded-lg px-2.5 py-1.5 text-xs font-mono"
                 style={{ backgroundColor: COLORS.bgElevated, color: COLORS.textPrimary }}
               />
               <Pressable
-                onPress={() => void handleCreateProfile()}
-                className="ml-auto rounded-lg px-3 py-1.5"
+                onPress={() => setShowProfileForm(false)}
+                className="ml-auto rounded-lg px-2.5 py-1.5"
+                style={{ backgroundColor: COLORS.bgElevated }}
+              >
+                <Text className="text-xs" style={{ color: COLORS.textSecondary }}>
+                  Cancelar
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => void handleSaveProfileForm()}
+                className="rounded-lg px-3 py-1.5"
                 style={{ backgroundColor: COLORS.accentCyan }}
               >
                 <Text className="text-xs font-bold" style={{ color: COLORS.bgPrimary }}>
@@ -360,10 +501,11 @@ export default function LabScreen() {
         <View className="mt-3 gap-2">
           {profiles.map((profile) => {
             const active = profile.id === activeProfileId;
+            const preferredLabel = resolveModelDisplayName(profile.default_model_id);
             return (
               <Pressable
                 key={profile.id}
-                onPress={() => void setActiveProfile(profile.id)}
+                onPress={() => void handleSelectProfile(profile)}
                 className="rounded-xl p-3"
                 style={{
                   backgroundColor: COLORS.bgPrimary,
@@ -372,20 +514,42 @@ export default function LabScreen() {
                 }}
               >
                 <View className="flex-row items-center justify-between">
-                  <View className="flex-row items-center">
+                  <View className="flex-1 flex-row flex-wrap items-center gap-1.5 pr-2">
                     {active ? <CheckCircle2 size={14} color={COLORS.accentCyan} /> : null}
-                    <Text
-                      className={`${active ? 'ml-1.5' : ''} text-xs font-bold`}
-                      style={{ color: COLORS.textPrimary }}
-                    >
+                    <Text className="text-xs font-bold" style={{ color: COLORS.textPrimary }}>
                       {profile.name}
                     </Text>
+                    {preferredLabel ? (
+                      <View
+                        className="rounded-full px-2 py-0.5"
+                        style={{ backgroundColor: 'rgba(255, 107, 43, 0.16)' }}
+                      >
+                        <Text
+                          className="text-[10px] font-semibold"
+                          style={{ color: COLORS.accentOrange }}
+                        >
+                          {preferredLabel}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
-                  {!profile.id.startsWith('profile-general') ? (
-                    <Pressable onPress={() => void deleteProfile(profile.id)}>
-                      <Trash2 size={14} color={COLORS.textSecondary} />
+
+                  <View className="flex-row items-center gap-2">
+                    <Pressable
+                      onPress={() => openEditProfileForm(profile)}
+                      accessibilityLabel="Editar perfil"
+                    >
+                      <Edit3 size={13} color={COLORS.textSecondary} />
                     </Pressable>
-                  ) : null}
+                    {!profile.id.startsWith('profile-general') ? (
+                      <Pressable
+                        onPress={() => void deleteProfile(profile.id)}
+                        accessibilityLabel="Eliminar perfil"
+                      >
+                        <Trash2 size={14} color={COLORS.textSecondary} />
+                      </Pressable>
+                    ) : null}
+                  </View>
                 </View>
                 <Text
                   numberOfLines={2}
@@ -456,6 +620,23 @@ export default function LabScreen() {
           })}
         </ScrollView>
 
+        {activeRemoteProvider === 'millm-lan' ? (
+          <View
+            className="mt-3 rounded-xl p-2.5"
+            style={{
+              backgroundColor: 'rgba(255, 107, 43, 0.1)',
+              borderWidth: 1,
+              borderColor: 'rgba(255, 107, 43, 0.35)',
+            }}
+          >
+            <Text className="text-[11px] leading-4" style={{ color: COLORS.textPrimary }}>
+              En tu PC ejecuta <Text className="font-mono font-bold">millm.exe keygen</Text> para
+              obtener tu clave <Text className="font-mono">millm_sk_...</Text> y luego{' '}
+              <Text className="font-mono font-bold">millm.exe serve --allow-lan</Text>.
+            </Text>
+          </View>
+        ) : null}
+
         <View className="mt-3 gap-2.5">
           <View>
             <Text className="mb-1 text-[11px]" style={{ color: COLORS.textSecondary }}>
@@ -492,21 +673,21 @@ export default function LabScreen() {
           <View>
             <View className="mb-1 flex-row items-center justify-between">
               <Text className="text-[11px]" style={{ color: COLORS.textSecondary }}>
-                API Key (expo-secure-store)
+                {activeRemoteProvider === 'millm-lan'
+                  ? 'API Key LAN (millm_sk_...)'
+                  : 'API Key (expo-secure-store)'}
               </Text>
               <Text
                 className="text-[11px] font-semibold"
                 style={{
                   color: providerKeyConfigured[activeRemoteProvider]
                     ? COLORS.statusGreen
-                    : COLORS.textSecondary,
+                    : COLORS.statusYellow,
                 }}
               >
-                {currentProvider.requiresApiKey
-                  ? providerKeyConfigured[activeRemoteProvider]
-                    ? 'Guardada en Keystore'
-                    : 'No configurada'
-                  : 'Opcional en LAN'}
+                {providerKeyConfigured[activeRemoteProvider]
+                  ? 'Guardada en Keystore'
+                  : 'Requerida (sin configurar)'}
               </Text>
             </View>
 
@@ -517,7 +698,11 @@ export default function LabScreen() {
                 secureTextEntry
                 autoCapitalize="none"
                 autoCorrect={false}
-                placeholder="Pega tu clave secreta…"
+                placeholder={
+                  activeRemoteProvider === 'millm-lan'
+                    ? 'millm_sk_...'
+                    : 'Pega tu clave secreta…'
+                }
                 placeholderTextColor={COLORS.textSecondary}
                 className="flex-1 rounded-xl px-3 py-2 text-xs font-mono"
                 style={{ backgroundColor: COLORS.bgPrimary, color: COLORS.textPrimary }}

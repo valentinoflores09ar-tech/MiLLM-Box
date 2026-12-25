@@ -16,21 +16,21 @@ const STATUS_META = {
     color: COLORS.statusGreen,
     bg: 'rgba(34, 197, 94, 0.14)',
     border: 'rgba(34, 197, 94, 0.35)',
-    hint: 'Ejecución fluida recomendada',
+    defaultHint: 'Ejecución fluida recomendada',
   },
   tight: {
     label: 'RAM Ajustado',
     color: COLORS.statusYellow,
     bg: 'rgba(245, 158, 11, 0.14)',
     border: 'rgba(245, 158, 11, 0.38)',
-    hint: 'Usa Auto-ajustar (n_ctx 2048 + q8_0)',
+    defaultHint: 'Memoria justa · KV Cache ya optimizado',
   },
   danger: {
     label: 'Riesgo OOM',
     color: COLORS.statusRed,
     bg: 'rgba(239, 68, 68, 0.14)',
     border: 'rgba(239, 68, 68, 0.40)',
-    hint: 'Puede cerrarse por falta de memoria',
+    defaultHint: 'Puede cerrarse por falta de memoria',
   },
 } as const;
 
@@ -44,6 +44,11 @@ export function RamBadge({ estimate, compact = false, onAutoAdjust }: RamBadgePr
       : estimate.status === 'tight'
         ? AlertTriangle
         : ShieldAlert;
+
+  const hintText =
+    estimate.status === 'tight' && estimate.suggestedParams
+      ? `Recomendado: Auto-ajustar a n_ctx ${estimate.suggestedParams.n_ctx} + ${estimate.suggestedParams.cache_type_k}`
+      : meta.defaultHint;
 
   if (compact) {
     return (
@@ -80,7 +85,7 @@ export function RamBadge({ estimate, compact = false, onAutoAdjust }: RamBadgePr
       </View>
 
       <Text className="mt-1 text-xs" style={{ color: COLORS.textSecondary }}>
-        {meta.hint}
+        {hintText}
       </Text>
 
       {estimate.suggestedParams && onAutoAdjust && estimate.status !== 'optimal' ? (

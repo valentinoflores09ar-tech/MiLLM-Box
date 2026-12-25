@@ -6,6 +6,7 @@ import type { GenerationParams, RemoteProviderId } from '../engine/types';
 import {
   deleteModelRow,
   listModels,
+  updateModelChatTemplate,
   updateModelMmproj,
   updateModelParams,
   upsertModel,
@@ -17,13 +18,15 @@ import {
   type DownloadTaskState,
 } from '../services/downloadManager';
 import { inferQuantFromText } from '../sync/deepLinkHandler';
+import { verifyGgufFileFast } from '../sync/integrity';
 import {
   FALLBACK_STUDIO_CATALOG,
   findCatalogUpdates,
   syncStudioCatalog,
 } from '../sync/studioCatalog';
 import type { CatalogDocument, CatalogModel } from '../sync/types';
-import { inferChatTemplate } from '../utils/chatTemplates';
+import { inferChatTemplate, type ChatTemplateName } from '../utils/chatTemplates';
+import { ensureEnoughDiskSpace } from '../utils/hardware';
 import { useSettingsStore } from './useSettingsStore';
 
 const MODELS_DIR = `${FileSystem.documentDirectory ?? ''}models/`;
@@ -37,6 +40,38 @@ async function ensureModelsDir(): Promise<void> {
 
 function safeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
+}
+
+/**
+ * Moves a DocumentPicker temporary file out of `cacheDirectory` into `MODELS_DIR`
+ * without duplicating gigabytes on disk. Falls back to copy + immediate cache cleanup
+ * if cross-filesystem rename is unsupported on a specific Android ROM.
+ */
+async function relocatePickedGguf(
+  fromUri: string,
+  destUri: string,
+  sizeHintBytes = 0
+): Promise<void> {
+  const cacheDir = FileSystem.cacheDirectory ?? '';
+  const isFromAppCache = Boolean(cacheDir && fromUri.startsWith(cacheDir));
+
+  if (isFromAppCache) {
+    try {
+      await FileSystem.moveAsync({ from: fromUri, to: destUri });
+      return;
+    } catch {
+      // Cross-mount fallback below
+    }
+  }
+
+  await ensureEnoughDiskSpace(sizeHintBytes);
+  try {
+    await FileSystem.copyAsync({ from: fromUri, to: destUri });
+  } finally {
+    if (isFromAppCache) {
+      await FileSystem.deleteAsync(fromUri, { idempotent: true }).catch(() => undefined);
+    }
+  }
 }
 
 interface ModelStoreState {
@@ -58,19 +93,27 @@ interface ModelStoreState {
 
   init: () => Promise<void>;
   refreshModels: () => Promise<void>;
+  syncFromEngine: () => void;
   loadLocalModel: (modelId: string, overrideParams?: Partial<GenerationParams>) => Promise<void>;
   unloadLocalModel: () => Promise<void>;
   activateRemoteModel: (providerId: RemoteProviderId) => Promise<void>;
+  activatePreferredModelId: (preferredId: string) => Promise<void>;
   importLocalGguf: (uri: string, filename: string, sizeBytes?: number) => Promise<ModelRow>;
-  attachMmproj: (modelId: string, uri: string, filename: string) => Promise<void>;
+  attachMmproj: (
+    modelId: string,
+    uri: string,
+    filename: string,
+    sizeBytes?: number
+  ) => Promise<void>;
   saveModelRecommendedParams: (modelId: string, params: Partial<GenerationParams>) => Promise<void>;
+  saveModelChatTemplate: (modelId: string, template: ChatTemplateName) => Promise<void>;
   deleteModel: (modelId: string) => Promise<void>;
   enqueueDownload: (request: DownloadRequest) => DownloadTaskState;
   syncCatalog: (force?: boolean) => Promise<void>;
 }
 
 let downloadUnsubscribe: (() => void) | null = null;
-let completedIdsSeen = new Set<string>();
+const completedIdsSeen = new Set<string>();
 
 export const useModelStore = create<ModelStoreState>((set, get) => ({
   models: [],
@@ -90,6 +133,8 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
   updatesAvailable: {},
 
   init: async () => {
+    await downloadManager.hydrate();
+
     if (!downloadUnsubscribe) {
       downloadUnsubscribe = downloadManager.subscribe((tasks) => {
         set({ downloads: tasks });
@@ -102,6 +147,7 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
         }
         if (needsRefresh) {
           void get().refreshModels();
+          void useSettingsStore.getState().refreshHardware();
         }
       });
     }
@@ -111,9 +157,45 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
   },
 
   refreshModels: async () => {
-    const models = await listModels();
-    const updates = findCatalogUpdates(get().studioCatalog.models, models);
-    set({ models, updatesAvailable: updates });
+    const rawModels = await listModels();
+    // Backfill mmproj_size_bytes transparently if a v1.1.0 row had mmproj_path without recorded size
+    const hydratedModels = await Promise.all(
+      rawModels.map(async (row) => {
+        if (row.mmproj_path && (!row.mmproj_size_bytes || row.mmproj_size_bytes <= 0)) {
+          try {
+            const info = await FileSystem.getInfoAsync(row.mmproj_path);
+            if (info.exists && typeof info.size === 'number' && info.size > 0) {
+              await updateModelMmproj(row.id, row.mmproj_path, info.size);
+              return { ...row, mmproj_size_bytes: info.size };
+            }
+          } catch {
+            // Keep existing row
+          }
+        }
+        return row;
+      })
+    );
+    const updates = findCatalogUpdates(get().studioCatalog.models, hydratedModels);
+    set({ models: hydratedModels, updatesAvailable: updates });
+  },
+
+  syncFromEngine: () => {
+    const activeLocal = localLlamaEngine.getLoadedModel();
+    if (activeLocal) {
+      set({
+        loadedModelId: activeLocal.id,
+        loadedKind: 'local',
+        loadedLabel: activeLocal.name,
+        isMultimodal: localLlamaEngine.isMultimodalReady(),
+      });
+    } else if (get().loadedKind === 'local') {
+      set({
+        loadedModelId: null,
+        loadedKind: null,
+        loadedLabel: null,
+        isMultimodal: false,
+      });
+    }
   },
 
   loadLocalModel: async (modelId, overrideParams) => {
@@ -125,6 +207,7 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
 
     set({ isLoadingModel: true, loadError: null });
     try {
+      await useSettingsStore.getState().refreshHardware();
       const baseParams = useSettingsStore.getState().generationParams;
       let modelSpecific: Partial<GenerationParams> = {};
       if (model.recommended_params_json) {
@@ -141,6 +224,7 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
       };
 
       await localLlamaEngine.load(modelId, effectiveParams);
+      await useSettingsStore.getState().refreshHardware();
       set({
         loadedModelId: model.id,
         loadedKind: 'local',
@@ -163,6 +247,7 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     set({ isLoadingModel: true });
     try {
       await localLlamaEngine.unload();
+      await useSettingsStore.getState().refreshHardware();
       set({
         loadedModelId: null,
         loadedKind: null,
@@ -184,10 +269,14 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     // Release any local model from RAM before switching to cloud/LAN remote inference
     if (get().loadedKind === 'local') {
       await localLlamaEngine.unload();
+      await settings.refreshHardware();
     }
 
     remoteApiEngine.configure(config);
-    await remoteApiEngine.load(`remote:${providerId}:${config.modelName}`, settings.generationParams);
+    await remoteApiEngine.load(
+      `remote:${providerId}:${config.modelName}`,
+      settings.generationParams
+    );
     settings.setActiveRemoteProvider(providerId);
 
     set({
@@ -199,6 +288,21 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     });
   },
 
+  activatePreferredModelId: async (preferredId) => {
+    if (!preferredId) return;
+    if (preferredId.startsWith('remote:')) {
+      const providerId = preferredId.split(':')[1] as RemoteProviderId;
+      if (providerId) {
+        await get().activateRemoteModel(providerId);
+      }
+      return;
+    }
+    const localExists = get().models.some((m) => m.id === preferredId);
+    if (localExists && !(get().loadedKind === 'local' && get().loadedModelId === preferredId)) {
+      await get().loadLocalModel(preferredId);
+    }
+  },
+
   importLocalGguf: async (uri, filename, sizeBytes) => {
     if (!filename.toLowerCase().endsWith('.gguf')) {
       throw new Error('Selecciona un archivo con extensión .gguf.');
@@ -208,12 +312,12 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
     const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const destUri = `${MODELS_DIR}${id}_${safeFileName(filename)}`;
 
-    await FileSystem.copyAsync({ from: uri, to: destUri });
-    const info = await FileSystem.getInfoAsync(destUri);
-    const resolvedSize =
-      info.exists && typeof info.size === 'number' && info.size > 0
-        ? info.size
-        : sizeBytes ?? 0;
+    await relocatePickedGguf(uri, destUri, sizeBytes ?? 0);
+
+    const check = await verifyGgufFileFast(destUri, 0, true);
+    if (!check.ok) {
+      throw new Error(check.error ?? 'El archivo seleccionado no es un GGUF binario válido.');
+    }
 
     const cleanName = filename.replace(/\.gguf$/i, '');
     const row: ModelRow = {
@@ -224,7 +328,8 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
       quant: inferQuantFromText(filename),
       file_path: destUri,
       mmproj_path: null,
-      size_bytes: resolvedSize,
+      mmproj_size_bytes: 0,
+      size_bytes: check.actualSizeBytes || sizeBytes || 0,
       sha256: null,
       chat_template: inferChatTemplate(filename),
       recommended_params_json: null,
@@ -233,22 +338,38 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
 
     await upsertModel(row);
     await get().refreshModels();
+    await useSettingsStore.getState().refreshHardware();
     return row;
   },
 
-  attachMmproj: async (modelId, uri, filename) => {
+  attachMmproj: async (modelId, uri, filename, sizeBytes) => {
     if (!filename.toLowerCase().endsWith('.gguf')) {
       throw new Error('El proyector de visión mmproj debe ser un archivo .gguf.');
     }
     await ensureModelsDir();
     const destUri = `${MODELS_DIR}${modelId}_mmproj_${safeFileName(filename)}`;
-    await FileSystem.copyAsync({ from: uri, to: destUri });
-    await updateModelMmproj(modelId, destUri);
+    await relocatePickedGguf(uri, destUri, sizeBytes ?? 0);
+
+    const check = await verifyGgufFileFast(destUri, 0, true);
+    if (!check.ok) {
+      throw new Error(check.error ?? 'El archivo mmproj seleccionado no es un GGUF válido.');
+    }
+
+    await updateModelMmproj(modelId, destUri, check.actualSizeBytes);
     await get().refreshModels();
+    await useSettingsStore.getState().refreshHardware();
   },
 
   saveModelRecommendedParams: async (modelId, params) => {
     await updateModelParams(modelId, JSON.stringify(params));
+    await get().refreshModels();
+  },
+
+  saveModelChatTemplate: async (modelId, template) => {
+    await updateModelChatTemplate(modelId, template);
+    if (get().loadedKind === 'local' && get().loadedModelId === modelId) {
+      localLlamaEngine.updateActiveChatTemplate(template);
+    }
     await get().refreshModels();
   },
 
@@ -267,6 +388,7 @@ export const useModelStore = create<ModelStoreState>((set, get) => ({
 
     await deleteModelRow(modelId);
     await get().refreshModels();
+    await useSettingsStore.getState().refreshHardware();
   },
 
   enqueueDownload: (request) => {

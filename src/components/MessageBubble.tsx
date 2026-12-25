@@ -1,7 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import { Image, Pressable, ScrollView, Text, View } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { Brain, Check, ChevronDown, ChevronRight, Copy, Zap } from 'lucide-react-native';
+import {
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ImageOff,
+  RotateCcw,
+  Zap,
+} from 'lucide-react-native';
 import { COLORS } from '../constants/theme';
 
 export interface MessageBubbleProps {
@@ -11,6 +20,7 @@ export interface MessageBubbleProps {
   tokPerSec?: number | null;
   ttftMs?: number | null;
   isStreaming?: boolean;
+  onRegenerate?: () => void;
 }
 
 interface ParsedBlock {
@@ -217,10 +227,12 @@ export function MessageBubble({
   tokPerSec,
   ttftMs,
   isStreaming = false,
+  onRegenerate,
 }: MessageBubbleProps) {
   const isUser = role === 'user';
   const [thinkOpen, setThinkOpen] = useState(false);
   const [copiedAll, setCopiedAll] = useState(false);
+  const [imageMissing, setImageMissing] = useState(false);
 
   const { thinkText, bodyText } = useMemo(() => splitThinkingAndBody(content), [content]);
   const blocks = useMemo(() => parseMarkdownBlocks(bodyText), [bodyText]);
@@ -242,11 +254,24 @@ export function MessageBubble({
         }}
       >
         {imageUri ? (
-          <Image
-            source={{ uri: imageUri }}
-            className="mb-2 h-40 w-56 rounded-xl"
-            resizeMode="cover"
-          />
+          imageMissing ? (
+            <View
+              className="mb-2 flex-row items-center rounded-xl px-3 py-2"
+              style={{ backgroundColor: COLORS.bgPrimary }}
+            >
+              <ImageOff size={14} color={COLORS.textSecondary} />
+              <Text className="ml-2 text-xs" style={{ color: COLORS.textSecondary }}>
+                Imagen adjunta ya no disponible en el dispositivo
+              </Text>
+            </View>
+          ) : (
+            <Image
+              source={{ uri: imageUri }}
+              onError={() => setImageMissing(true)}
+              className="mb-2 h-40 w-56 rounded-xl"
+              resizeMode="cover"
+            />
+          )
         ) : null}
 
         {thinkText !== null ? (
@@ -313,7 +338,7 @@ export function MessageBubble({
           </Text>
         ) : null}
 
-        {/* Assistant telemetry footer (tok/s + TTFT + Copy) */}
+        {/* Assistant telemetry footer (tok/s + TTFT + Regenerate + Copy) */}
         {!isUser && !isStreaming ? (
           <View
             className="mt-2.5 flex-row items-center justify-between border-t pt-2"
@@ -341,23 +366,38 @@ export function MessageBubble({
               ) : null}
             </View>
 
-            <Pressable
-              onPress={() => void handleCopyFull()}
-              className="flex-row items-center rounded px-1.5 py-0.5"
-              accessibilityLabel="Copiar respuesta"
-            >
-              {copiedAll ? (
-                <Check size={12} color={COLORS.statusGreen} />
-              ) : (
-                <Copy size={12} color={COLORS.textSecondary} />
-              )}
-              <Text
-                className="ml-1 text-[11px]"
-                style={{ color: copiedAll ? COLORS.statusGreen : COLORS.textSecondary }}
+            <View className="flex-row items-center gap-2">
+              {onRegenerate ? (
+                <Pressable
+                  onPress={onRegenerate}
+                  className="flex-row items-center rounded px-1.5 py-0.5"
+                  accessibilityLabel="Regenerar respuesta"
+                >
+                  <RotateCcw size={12} color={COLORS.accentCyan} />
+                  <Text className="ml-1 text-[11px]" style={{ color: COLORS.accentCyan }}>
+                    Regenerar
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                onPress={() => void handleCopyFull()}
+                className="flex-row items-center rounded px-1.5 py-0.5"
+                accessibilityLabel="Copiar respuesta"
               >
-                {copiedAll ? 'Copiado' : 'Copiar'}
-              </Text>
-            </Pressable>
+                {copiedAll ? (
+                  <Check size={12} color={COLORS.statusGreen} />
+                ) : (
+                  <Copy size={12} color={COLORS.textSecondary} />
+                )}
+                <Text
+                  className="ml-1 text-[11px]"
+                  style={{ color: copiedAll ? COLORS.statusGreen : COLORS.textSecondary }}
+                >
+                  {copiedAll ? 'Copiado' : 'Copiar'}
+                </Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
       </View>

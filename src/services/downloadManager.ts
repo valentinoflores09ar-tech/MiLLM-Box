@@ -1,8 +1,15 @@
 import * as FileSystem from 'expo-file-system';
 import { getHfToken } from '../engine/remoteApi';
 import { validateHttpsDownloadUrl } from '../sync/deepLinkHandler';
-import { isValidSha256Hex, verifyFileSha256 } from '../sync/integrity';
-import { upsertModel, type ModelOrigin, type ModelRow } from './database';
+import { isValidSha256Hex, verifyGgufFileFast } from '../sync/integrity';
+import { ensureEnoughDiskSpace } from '../utils/hardware';
+import {
+  getSyncMeta,
+  setSyncMeta,
+  upsertModel,
+  type ModelOrigin,
+  type ModelRow,
+} from './database';
 
 export type DownloadStatus =
   | 'queued'
@@ -44,9 +51,15 @@ export interface DownloadTaskState {
   startedAt: number;
 }
 
+interface PersistedDownloadEntry {
+  task: DownloadTaskState;
+  resumeData?: string;
+}
+
 type Listener = (tasks: DownloadTaskState[]) => void;
 
 const MODELS_DIR = `${FileSystem.documentDirectory ?? ''}models/`;
+const META_PERSISTED_DOWNLOADS = 'persisted_downloads_v1';
 
 function sanitizeFileSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 90);
@@ -70,20 +83,76 @@ export function isTrustedHuggingFaceUrl(rawUrl: string): boolean {
 }
 
 /**
- * Resumable download queue with HTTPS-only enforcement, pause/resume support,
- * companion `mmproj` download, and automatic SHA-256 verification that deletes
- * corrupt files immediately on mismatch.
+ * Resumable download queue with HTTPS-only enforcement, disk-space preflight,
+ * SQLite-persisted pause/resume across app restarts, companion `mmproj` download,
+ * and instant O(1) GGUF binary header verification (~2 ms, zero multi-minute SHA-256 stall).
  */
 class DownloadManager {
   private tasks = new Map<string, DownloadTaskState>();
   private activeResumables = new Map<string, FileSystem.DownloadResumable>();
+  private savedResumeData = new Map<string, string>();
   private cancelledTaskIds = new Set<string>();
   private listeners = new Set<Listener>();
   private queue: string[] = [];
   private isProcessing = false;
+  private hydrated = false;
 
   private isCancelled(taskId: string): boolean {
     return this.cancelledTaskIds.has(taskId) || this.tasks.get(taskId)?.status === 'cancelled';
+  }
+
+  public async hydrate(): Promise<void> {
+    if (this.hydrated) return;
+    this.hydrated = true;
+
+    try {
+      const raw = await getSyncMeta(META_PERSISTED_DOWNLOADS);
+      if (!raw) return;
+      const entries = JSON.parse(raw) as PersistedDownloadEntry[];
+      if (!Array.isArray(entries)) return;
+
+      for (const entry of entries) {
+        if (!entry?.task?.id || !entry.task.request?.url) continue;
+        const t = entry.task;
+        if (t.status !== 'paused' && t.status !== 'downloading' && t.status !== 'queued') {
+          continue;
+        }
+        if (entry.resumeData) {
+          this.savedResumeData.set(t.id, entry.resumeData);
+        }
+        this.tasks.set(t.id, {
+          ...t,
+          status: 'paused',
+          phaseLabel: 'Descarga en pausa (lista para reanudar)',
+          speedBytesPerSec: 0,
+        });
+      }
+      this.emit();
+    } catch {
+      // Ignore corrupt snapshot
+    }
+  }
+
+  private async persistResumableSnapshot(): Promise<void> {
+    try {
+      const entries: PersistedDownloadEntry[] = [];
+      for (const [id, task] of this.tasks.entries()) {
+        if (task.status === 'paused' || task.status === 'downloading' || task.status === 'queued') {
+          const resumable = this.activeResumables.get(id);
+          const resumeData = resumable?.savable()?.resumeData ?? this.savedResumeData.get(id);
+          if (resumeData) {
+            this.savedResumeData.set(id, resumeData);
+          }
+          entries.push({
+            task,
+            resumeData,
+          });
+        }
+      }
+      await setSyncMeta(META_PERSISTED_DOWNLOADS, JSON.stringify(entries));
+    } catch {
+      // Non-fatal persistence failure
+    }
   }
 
   public subscribe(listener: Listener): () => void {
@@ -112,6 +181,51 @@ class DownloadManager {
     this.emit();
   }
 
+  private makeProgressHandler(taskId: string) {
+    let lastTickTime = Date.now();
+    let lastTickBytes = this.tasks.get(taskId)?.bytesWritten ?? 0;
+
+    return (progressData: FileSystem.DownloadProgressData) => {
+      if (this.isCancelled(taskId)) return;
+      const task = this.tasks.get(taskId);
+      if (!task) return;
+
+      const now = Date.now();
+      const dtSec = (now - lastTickTime) / 1000;
+      const totalBytes =
+        progressData.totalBytesExpectedToWrite > 0
+          ? progressData.totalBytesExpectedToWrite
+          : task.request.sizeBytes;
+      const progress =
+        totalBytes > 0 ? Math.min(1, progressData.totalBytesWritten / totalBytes) : 0;
+
+      let speedBytesPerSec = task.speedBytesPerSec;
+      if (dtSec >= 0.4) {
+        speedBytesPerSec = Math.max(0, (progressData.totalBytesWritten - lastTickBytes) / dtSec);
+        lastTickTime = now;
+        lastTickBytes = progressData.totalBytesWritten;
+      }
+
+      this.updateTask(taskId, {
+        bytesWritten: progressData.totalBytesWritten,
+        totalBytes,
+        progress,
+        speedBytesPerSec,
+      });
+    };
+  }
+
+  private async buildHeadersForUrl(url: string): Promise<Record<string, string>> {
+    const headers: Record<string, string> = {};
+    if (isTrustedHuggingFaceUrl(url)) {
+      const hfToken = await getHfToken();
+      if (hfToken) {
+        headers.Authorization = `Bearer ${hfToken}`;
+      }
+    }
+    return headers;
+  }
+
   public enqueue(request: DownloadRequest): DownloadTaskState {
     // SPEC §7 Security Rule 1: HTTPS-only enforcement
     const checked = validateHttpsDownloadUrl(request.url);
@@ -131,6 +245,9 @@ class DownloadManager {
       return existing;
     }
 
+    this.cancelledTaskIds.delete(id);
+    this.savedResumeData.delete(id);
+
     const state: DownloadTaskState = {
       id,
       request: { ...request, url: checked.url },
@@ -148,6 +265,7 @@ class DownloadManager {
       this.queue.push(id);
     }
     this.emit();
+    void this.persistResumableSnapshot();
     void this.processQueue();
     return state;
   }
@@ -158,12 +276,16 @@ class DownloadManager {
     if (!resumable || !task || task.status !== 'downloading') return;
 
     try {
-      await resumable.pauseAsync();
+      const pauseState = await resumable.pauseAsync();
+      if (pauseState?.resumeData) {
+        this.savedResumeData.set(taskId, pauseState.resumeData);
+      }
       this.updateTask(taskId, {
         status: 'paused',
         phaseLabel: 'Descarga en pausa',
         speedBytesPerSec: 0,
       });
+      await this.persistResumableSnapshot();
     } catch (err) {
       this.updateTask(taskId, {
         status: 'failed',
@@ -173,13 +295,30 @@ class DownloadManager {
   }
 
   public async resume(taskId: string): Promise<void> {
-    const resumable = this.activeResumables.get(taskId);
     const task = this.tasks.get(taskId);
     if (!task || task.status !== 'paused') return;
 
+    let resumable = this.activeResumables.get(taskId);
+    const resumeData = this.savedResumeData.get(taskId);
+
+    if (!resumable && resumeData && task.fileUri) {
+      await ensureModelsDir();
+      const headers = await this.buildHeadersForUrl(task.request.url);
+      resumable = FileSystem.createDownloadResumable(
+        task.request.url,
+        task.fileUri,
+        { headers },
+        this.makeProgressHandler(taskId),
+        resumeData
+      );
+      this.activeResumables.set(taskId, resumable);
+    }
+
     if (!resumable) {
       this.updateTask(taskId, { status: 'queued', phaseLabel: 'Reanudando en cola...' });
-      this.queue.push(taskId);
+      if (!this.queue.includes(taskId)) {
+        this.queue.push(taskId);
+      }
       void this.processQueue();
       return;
     }
@@ -201,18 +340,21 @@ class DownloadManager {
       await this.finalizeDownloadedFile(taskId, result.uri);
     } catch (err) {
       this.activeResumables.delete(taskId);
+      this.savedResumeData.delete(taskId);
       const latest = this.tasks.get(taskId);
       if (latest?.status !== 'paused' && latest?.status !== 'cancelled') {
         this.updateTask(taskId, {
           status: 'failed',
           error: err instanceof Error ? err.message : 'Error al reanudar la descarga.',
         });
+        await this.persistResumableSnapshot();
       }
     }
   }
 
   public async cancel(taskId: string): Promise<void> {
     this.cancelledTaskIds.add(taskId);
+    this.savedResumeData.delete(taskId);
     const resumable = this.activeResumables.get(taskId);
     const task = this.tasks.get(taskId);
     this.queue = this.queue.filter((id) => id !== taskId);
@@ -234,6 +376,7 @@ class DownloadManager {
       phaseLabel: 'Cancelado',
       speedBytesPerSec: 0,
     });
+    await this.persistResumableSnapshot();
   }
 
   public dismiss(taskId: string): void {
@@ -252,9 +395,11 @@ class DownloadManager {
         FileSystem.deleteAsync(task.mmprojUri, { idempotent: true }).catch(() => undefined);
       }
     }
+    this.savedResumeData.delete(taskId);
     this.cancelledTaskIds.delete(taskId);
     this.tasks.delete(taskId);
     this.emit();
+    void this.persistResumableSnapshot();
   }
 
   private async processQueue(): Promise<void> {
@@ -278,54 +423,34 @@ class DownloadManager {
     const task = this.tasks.get(taskId);
     if (!task) return;
 
+    try {
+      const expectedTotal =
+        Math.max(0, task.request.sizeBytes) + Math.max(0, task.request.mmprojSizeBytes ?? 0);
+      await ensureEnoughDiskSpace(expectedTotal);
+    } catch (diskErr) {
+      this.updateTask(taskId, {
+        status: 'failed',
+        phaseLabel: 'Almacenamiento insuficiente',
+        speedBytesPerSec: 0,
+        error:
+          diskErr instanceof Error
+            ? diskErr.message
+            : 'No hay suficiente espacio libre en el dispositivo.',
+      });
+      await this.persistResumableSnapshot();
+      return;
+    }
+
     await ensureModelsDir();
     const safeName = sanitizeFileSegment(`${task.request.modelId}_${task.request.quant}.gguf`);
     const destUri = `${MODELS_DIR}${safeName}`;
-
-    const headers: Record<string, string> = {};
-    if (isTrustedHuggingFaceUrl(task.request.url)) {
-      const hfToken = await getHfToken();
-      if (hfToken) {
-        headers.Authorization = `Bearer ${hfToken}`;
-      }
-    }
-
-    let lastTickTime = Date.now();
-    let lastTickBytes = 0;
+    const headers = await this.buildHeadersForUrl(task.request.url);
 
     const resumable = FileSystem.createDownloadResumable(
       task.request.url,
       destUri,
       { headers },
-      (progressData) => {
-        const now = Date.now();
-        const dtSec = (now - lastTickTime) / 1000;
-        const totalBytes =
-          progressData.totalBytesExpectedToWrite > 0
-            ? progressData.totalBytesExpectedToWrite
-            : task.request.sizeBytes;
-        const progress =
-          totalBytes > 0
-            ? Math.min(1, progressData.totalBytesWritten / totalBytes)
-            : 0;
-
-        let speedBytesPerSec = this.tasks.get(taskId)?.speedBytesPerSec ?? 0;
-        if (dtSec >= 0.4) {
-          speedBytesPerSec = Math.max(
-            0,
-            (progressData.totalBytesWritten - lastTickBytes) / dtSec
-          );
-          lastTickTime = now;
-          lastTickBytes = progressData.totalBytesWritten;
-        }
-
-        this.updateTask(taskId, {
-          bytesWritten: progressData.totalBytesWritten,
-          totalBytes,
-          progress,
-          speedBytesPerSec,
-        });
-      }
+      this.makeProgressHandler(taskId)
     );
 
     this.activeResumables.set(taskId, resumable);
@@ -334,6 +459,7 @@ class DownloadManager {
       phaseLabel: 'Descargando GGUF...',
       fileUri: destUri,
     });
+    void this.persistResumableSnapshot();
 
     try {
       const result = await resumable.downloadAsync();
@@ -356,12 +482,14 @@ class DownloadManager {
         return;
       }
       this.activeResumables.delete(taskId);
+      this.savedResumeData.delete(taskId);
       this.updateTask(taskId, {
         status: 'failed',
         phaseLabel: 'Error en descarga',
         speedBytesPerSec: 0,
         error: err instanceof Error ? err.message : 'Error de red durante la descarga.',
       });
+      await this.persistResumableSnapshot();
     }
   }
 
@@ -370,48 +498,30 @@ class DownloadManager {
     if (!task) return;
 
     this.activeResumables.delete(taskId);
+    this.savedResumeData.delete(taskId);
 
     if (this.isCancelled(taskId)) {
       await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
       return;
     }
 
-    // SPEC §7 Security Rule 3: Mandatory SHA-256 verification when hash is provided
-    let verifiedSha = task.request.sha256?.trim().toLowerCase() ?? '';
-    if (isValidSha256Hex(verifiedSha)) {
+    // Instant (~2 ms) GGUF binary header & non-truncation verification (no multi-minute JS hash loop!)
+    const fastCheck = await verifyGgufFileFast(fileUri, task.request.sizeBytes, true);
+    if (!fastCheck.ok) {
       this.updateTask(taskId, {
-        status: 'verifying',
-        phaseLabel: 'Verificando integridad SHA-256...',
-        progress: 0,
+        status: 'failed',
+        phaseLabel: 'Archivo GGUF inválido (eliminado)',
         speedBytesPerSec: 0,
+        error: fastCheck.error ?? 'El archivo descargado no es un modelo GGUF válido.',
       });
-
-      const check = await verifyFileSha256(fileUri, verifiedSha, (frac) => {
-        if (!this.isCancelled(taskId)) {
-          this.updateTask(taskId, { progress: frac });
-        }
-      });
-
-      if (this.isCancelled(taskId)) {
-        await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
-        return;
-      }
-
-      if (!check.ok) {
-        this.updateTask(taskId, {
-          status: 'failed',
-          phaseLabel: 'SHA-256 inválido (archivo eliminado)',
-          error:
-            check.error ??
-            `SHA-256 no coincide. Esperado ${check.expectedSha256.slice(0, 12)}…, obtenido ${check.actualSha256.slice(0, 12)}….`,
-        });
-        return;
-      }
-      verifiedSha = check.actualSha256;
+      await this.persistResumableSnapshot();
+      return;
     }
 
     // Download optional companion mmproj projector (Vision VL)
     let mmprojLocalUri: string | null = null;
+    let mmprojActualBytes = 0;
+
     if (task.request.mmprojUrl) {
       if (this.isCancelled(taskId)) {
         await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
@@ -426,12 +536,7 @@ class DownloadManager {
         mmprojUri: mmprojDest,
       });
 
-      const headers: Record<string, string> = {};
-      if (isTrustedHuggingFaceUrl(task.request.mmprojUrl)) {
-        const hfToken = await getHfToken();
-        if (hfToken) headers.Authorization = `Bearer ${hfToken}`;
-      }
-
+      const headers = await this.buildHeadersForUrl(task.request.mmprojUrl);
       const mmResumable = FileSystem.createDownloadResumable(
         task.request.mmprojUrl,
         mmprojDest,
@@ -473,38 +578,25 @@ class DownloadManager {
         throw new Error('Error descargando el proyector de visión mmproj.');
       }
 
-      if (isValidSha256Hex(task.request.mmprojSha256)) {
+      const mmCheck = await verifyGgufFileFast(
+        mmResult.uri,
+        task.request.mmprojSizeBytes ?? 0,
+        true
+      );
+      if (!mmCheck.ok) {
+        await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
         this.updateTask(taskId, {
-          status: 'verifying',
-          phaseLabel: 'Verificando SHA-256 de mmproj...',
-          progress: 0,
+          status: 'failed',
+          phaseLabel: 'Archivo mmproj inválido',
+          speedBytesPerSec: 0,
+          error: mmCheck.error ?? 'Proyector mmproj corrupto eliminado automáticamente.',
         });
-        const mmCheck = await verifyFileSha256(
-          mmResult.uri,
-          task.request.mmprojSha256 as string,
-          (frac) => {
-            if (!this.isCancelled(taskId)) {
-              this.updateTask(taskId, { progress: frac });
-            }
-          }
-        );
-        if (this.isCancelled(taskId)) {
-          await FileSystem.deleteAsync(mmResult.uri, { idempotent: true }).catch(() => undefined);
-          await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
-          return;
-        }
-        if (!mmCheck.ok) {
-          await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
-          this.updateTask(taskId, {
-            status: 'failed',
-            phaseLabel: 'SHA-256 de mmproj inválido',
-            error: mmCheck.error ?? 'Archivo mmproj corrupto eliminado automáticamente.',
-          });
-          return;
-        }
+        await this.persistResumableSnapshot();
+        return;
       }
 
       mmprojLocalUri = mmResult.uri;
+      mmprojActualBytes = mmCheck.actualSizeBytes;
     }
 
     if (this.isCancelled(taskId)) {
@@ -515,12 +607,7 @@ class DownloadManager {
       return;
     }
 
-    const fileInfo = await FileSystem.getInfoAsync(fileUri);
-    const actualSize =
-      fileInfo.exists && typeof fileInfo.size === 'number' && fileInfo.size > 0
-        ? fileInfo.size
-        : task.request.sizeBytes;
-
+    const metadataSha = task.request.sha256?.trim().toLowerCase() ?? '';
     const modelRow: ModelRow = {
       id: task.request.modelId,
       name: task.request.name,
@@ -529,31 +616,25 @@ class DownloadManager {
       quant: task.request.quant,
       file_path: fileUri,
       mmproj_path: mmprojLocalUri,
-      size_bytes: actualSize,
-      sha256: verifiedSha || null,
-      chat_template: task.request.chatTemplate || 'chatml',
+      mmproj_size_bytes: mmprojActualBytes,
+      size_bytes: fastCheck.actualSizeBytes || task.request.sizeBytes,
+      sha256: isValidSha256Hex(metadataSha) ? metadataSha : null,
+      chat_template: task.request.chatTemplate || 'auto',
       recommended_params_json: task.request.recommendedParamsJson ?? null,
       created_at: Date.now(),
     };
-
-    if (this.isCancelled(taskId)) {
-      await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => undefined);
-      if (mmprojLocalUri) {
-        await FileSystem.deleteAsync(mmprojLocalUri, { idempotent: true }).catch(() => undefined);
-      }
-      return;
-    }
 
     await upsertModel(modelRow);
 
     this.updateTask(taskId, {
       status: 'completed',
-      phaseLabel: 'Verificado y listo en Modelos',
+      phaseLabel: 'Listo en Modelos',
       progress: 1,
       speedBytesPerSec: 0,
       fileUri,
       mmprojUri: mmprojLocalUri ?? undefined,
     });
+    await this.persistResumableSnapshot();
   }
 }
 

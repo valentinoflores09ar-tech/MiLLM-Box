@@ -1,5 +1,5 @@
 import { DEEP_LINK_SCHEME } from '../constants/theme';
-import { normalizeChatTemplate } from '../utils/chatTemplates';
+import { inferChatTemplate, normalizeChatTemplate } from '../utils/chatTemplates';
 import { isValidSha256Hex } from './integrity';
 import type { ColabImportPayload, DeepLinkOutcome } from './types';
 
@@ -30,10 +30,38 @@ function parseManualQuery(queryString: string): Map<string, string> {
   return map;
 }
 
+function isDisallowedLocalOrPrivateHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower === '[::1]' ||
+    lower === '0.0.0.0'
+  ) {
+    return true;
+  }
+
+  const ipv4Match = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!ipv4Match) return false;
+
+  const octets = ipv4Match.slice(1).map((n) => Number.parseInt(n, 10));
+  if (octets.some((o) => !Number.isFinite(o) || o < 0 || o > 255)) {
+    return true;
+  }
+
+  const [a, b] = octets;
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
 /**
- * Validates that a download URL strictly uses HTTPS (`https://`) per SPEC §7 Security Rule 1.
- * Rejects http://, file://, javascript:, data:, and malformed URLs without relying on
- * incomplete React Native URLSearchParams polyfills.
+ * Validates that a download URL strictly uses public HTTPS (`https://`) per SPEC §7 Security Rule 1.
+ * Rejects http://, file://, embedded credentials (`user:pass@host`), malformed ports,
+ * and loopback/private LAN hosts in external model import links.
  */
 export function validateHttpsDownloadUrl(
   rawUrl: string
@@ -45,7 +73,10 @@ export function validateHttpsDownloadUrl(
 
   const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
   if (!schemeMatch) {
-    return { ok: false, error: 'La URL de descarga no tiene un esquema válido (se requiere https://).' };
+    return {
+      ok: false,
+      error: 'La URL de descarga no tiene un esquema válido (se requiere https://).',
+    };
   }
 
   const protocol = `${schemeMatch[1].toLowerCase()}:`;
@@ -59,11 +90,47 @@ export function validateHttpsDownloadUrl(
   const afterScheme = trimmed.slice(schemeMatch[0].length);
   const authorityEnd = afterScheme.search(/[/?#]/);
   const authority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
-  const hostPort = authority.includes('@') ? authority.split('@').pop() ?? '' : authority;
-  const domain = hostPort.split(':')[0].trim().toLowerCase();
 
-  if (!domain || !domain.includes('.') && domain !== 'localhost') {
-    return { ok: false, error: 'La URL HTTPS no contiene un dominio válido.' };
+  if (authority.includes('@')) {
+    return {
+      ok: false,
+      error: 'Por seguridad no se permiten credenciales embebidas en la URL de descarga.',
+    };
+  }
+
+  if (authority.startsWith('[')) {
+    return {
+      ok: false,
+      error: 'Usa un dominio público HTTPS válido para descargar el modelo.',
+    };
+  }
+
+  const colonParts = authority.split(':');
+  if (colonParts.length > 2) {
+    return { ok: false, error: 'Autoridad o puerto inválido en la URL HTTPS.' };
+  }
+
+  const domain = (colonParts[0] ?? '').trim().toLowerCase();
+  if (colonParts.length === 2) {
+    const portStr = colonParts[1].trim();
+    if (!/^\d{1,5}$/.test(portStr)) {
+      return { ok: false, error: 'El puerto en la URL HTTPS no es válido.' };
+    }
+    const portNum = Number.parseInt(portStr, 10);
+    if (portNum < 1 || portNum > 65535) {
+      return { ok: false, error: 'El puerto en la URL HTTPS está fuera de rango (1–65535).' };
+    }
+  }
+
+  if (!domain || !domain.includes('.') || domain.startsWith('.') || domain.endsWith('.')) {
+    return { ok: false, error: 'La URL HTTPS no contiene un dominio público válido.' };
+  }
+
+  if (isDisallowedLocalOrPrivateHost(domain)) {
+    return {
+      ok: false,
+      error: 'No se permiten direcciones IP privadas o localhost en enlaces de descarga.',
+    };
   }
 
   return {
@@ -127,7 +194,7 @@ export function parseMillmDeepLink(rawInput: string): DeepLinkOutcome {
       domain: checked.domain,
       sizeBytes: 0,
       sha256: '',
-      template: normalizeChatTemplate(name),
+      template: inferChatTemplate(name),
       source: 'url',
       version: '1.0.0',
     };
@@ -186,7 +253,7 @@ export function parseMillmDeepLink(rawInput: string): DeepLinkOutcome {
     if (rawSha && !isValidSha256Hex(rawSha)) {
       return {
         ok: false,
-        error: 'El parámetro sha256 del QR/enlace no es un hash SHA-256 válido de 64 hex.',
+        error: 'El parámetro sha256 del QR/enlace tiene formato inválido.',
       };
     }
 
@@ -194,7 +261,7 @@ export function parseMillmDeepLink(rawInput: string): DeepLinkOutcome {
     if (rawMmprojSha && !isValidSha256Hex(rawMmprojSha)) {
       return {
         ok: false,
-        error: 'El parámetro mmproj_sha256 no es un hash SHA-256 válido de 64 hex.',
+        error: 'El parámetro mmproj_sha256 tiene formato inválido.',
       };
     }
 
@@ -207,7 +274,8 @@ export function parseMillmDeepLink(rawInput: string): DeepLinkOutcome {
 
     const name = sanitizeDisplayName(parsed.params.get('name') ?? '', checkedUrl.url);
     const quant = (parsed.params.get('quant') ?? '').trim() || inferQuantFromText(name);
-    const template = normalizeChatTemplate(parsed.params.get('template') ?? 'millm');
+    const rawTemplate = parsed.params.get('template');
+    const template = rawTemplate ? normalizeChatTemplate(rawTemplate) : inferChatTemplate(name);
     const rawSource = (parsed.params.get('source') ?? 'colab-live').trim().toLowerCase();
     const source: ColabImportPayload['source'] =
       rawSource === 'studio-official'

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -26,6 +26,7 @@ import { DownloadProgress } from '../../src/components/DownloadProgress';
 import { RamBadge } from '../../src/components/RamBadge';
 import { COLORS } from '../../src/constants/theme';
 import type { ModelRow } from '../../src/services/database';
+import { useChatStore } from '../../src/store/useChatStore';
 import { useModelStore } from '../../src/store/useModelStore';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
 import { estimateModelRam, formatBytes } from '../../src/utils/ramEstimator';
@@ -37,6 +38,7 @@ export default function ModelsScreen() {
 
   const hardware = useSettingsStore((s) => s.hardware);
   const generationParams = useSettingsStore((s) => s.generationParams);
+  const refreshHardware = useSettingsStore((s) => s.refreshHardware);
   const updateGenerationParams = useSettingsStore((s) => s.updateGenerationParams);
 
   const models = useModelStore((s) => s.models);
@@ -53,6 +55,10 @@ export default function ModelsScreen() {
   const deleteModel = useModelStore((s) => s.deleteModel);
   const enqueueDownload = useModelStore((s) => s.enqueueDownload);
 
+  useEffect(() => {
+    void refreshHardware();
+  }, [refreshHardware]);
+
   const handleImportGguf = async () => {
     try {
       const picked = await DocumentPicker.getDocumentAsync({
@@ -66,12 +72,12 @@ export default function ModelsScreen() {
       const added = await importLocalGguf(asset.uri, asset.name, asset.size ?? undefined);
       Alert.alert(
         'Modelo importado',
-        `${added.name} (${formatBytes(added.size_bytes)}) añadido a tu biblioteca local.`
+        `${added.name} (${formatBytes(added.size_bytes)}) añadido sin duplicar caché.`
       );
     } catch (err) {
       Alert.alert(
         'Error al importar GGUF',
-        err instanceof Error ? err.message : 'Verifica que el archivo termine en .gguf.'
+        err instanceof Error ? err.message : 'Verifica que el archivo sea un .gguf válido.'
       );
     } finally {
       setImporting(false);
@@ -87,10 +93,10 @@ export default function ModelsScreen() {
       });
       if (picked.canceled || !picked.assets[0]) return;
       const asset = picked.assets[0];
-      await attachMmproj(model.id, asset.uri, asset.name);
+      await attachMmproj(model.id, asset.uri, asset.name, asset.size ?? undefined);
       Alert.alert(
         'Visión (mmproj) vinculada',
-        `Proyector ${asset.name} asociado a ${model.name}. Recarga el modelo para activar visión en el chat.`
+        `Proyector ${asset.name} asociado a ${model.name}. Recarga el modelo para activar cámara y galería en el chat.`
       );
     } catch (err) {
       Alert.alert(
@@ -101,15 +107,21 @@ export default function ModelsScreen() {
   };
 
   const handleToggleLoad = async (model: ModelRow) => {
+    if (useChatStore.getState().isGenerating) {
+      await useChatStore.getState().stopGeneration();
+    }
+
     if (loadedKind === 'local' && loadedModelId === model.id) {
       await unloadLocalModel();
       return;
     }
 
-    const estimate = estimateModelRam(model.size_bytes, hardware.availableRamGb, {
+    const freshHw = await refreshHardware();
+    const estimate = estimateModelRam(model.size_bytes, freshHw.availableRamGb, {
       n_ctx: generationParams.n_ctx,
       cache_type_k: generationParams.cache_type_k,
       cache_type_v: generationParams.cache_type_v,
+      mmprojSizeBytes: model.mmproj_size_bytes ?? 0,
     });
 
     const proceedLoad = async () => {
@@ -125,22 +137,35 @@ export default function ModelsScreen() {
     };
 
     if (estimate.status === 'danger') {
+      const actions: Array<{
+        text: string;
+        style?: 'cancel' | 'destructive' | 'default';
+        onPress?: () => void;
+      }> = [{ text: 'Cancelar', style: 'cancel' }];
+
+      if (estimate.suggestedParams) {
+        const sug = estimate.suggestedParams;
+        actions.push({
+          text: `Auto-ajustar (ctx ${sug.n_ctx}) y cargar`,
+          onPress: () => {
+            void (async () => {
+              await updateGenerationParams(sug);
+              await proceedLoad();
+            })();
+          },
+        });
+      }
+
+      actions.push({
+        text: 'Cargar igual',
+        style: 'destructive',
+        onPress: () => void proceedLoad(),
+      });
+
       Alert.alert(
         'Advertencia de memoria (Riesgo OOM)',
         `Este modelo estima ${estimate.estimatedRamGb.toFixed(2)} GB sobre ${estimate.availableRamGb.toFixed(2)} GB asignables. Android podría cerrar la app. ¿Cargar bajo tu responsabilidad?`,
-        [
-          { text: 'Cancelar', style: 'cancel' },
-          {
-            text: 'Auto-ajustar y cargar',
-            onPress: async () => {
-              if (estimate.suggestedParams) {
-                await updateGenerationParams(estimate.suggestedParams);
-              }
-              await proceedLoad();
-            },
-          },
-          { text: 'Cargar igual', style: 'destructive', onPress: () => void proceedLoad() },
-        ]
+        actions
       );
       return;
     }
@@ -149,9 +174,10 @@ export default function ModelsScreen() {
   };
 
   const handleDelete = (model: ModelRow) => {
+    const totalBytes = model.size_bytes + (model.mmproj_size_bytes ?? 0);
     Alert.alert(
       'Eliminar modelo',
-      `Se borrará "${model.name}" y sus archivos locales (${formatBytes(model.size_bytes)}).`,
+      `Se borrará "${model.name}" y sus archivos locales (${formatBytes(totalBytes)}).`,
       [
         { text: 'Cancelar', style: 'cancel' },
         {
@@ -173,12 +199,24 @@ export default function ModelsScreen() {
         paddingBottom: 28,
       }}
     >
-      <Text className="text-xl font-bold" style={{ color: COLORS.textPrimary }}>
-        Biblioteca de Modelos
-      </Text>
-      <Text className="mt-0.5 text-xs" style={{ color: COLORS.textSecondary }}>
-        Gestiona archivos .gguf en local, controla tu RAM y carga un modelo a la vez.
-      </Text>
+      <View className="flex-row items-center justify-between">
+        <View className="flex-1 pr-2">
+          <Text className="text-xl font-bold" style={{ color: COLORS.textPrimary }}>
+            Biblioteca de Modelos
+          </Text>
+          <Text className="mt-0.5 text-xs" style={{ color: COLORS.textSecondary }}>
+            Gestiona archivos .gguf en local, controla tu RAM y carga un modelo a la vez.
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => void refreshHardware()}
+          className="rounded-xl p-2"
+          style={{ backgroundColor: COLORS.bgSurface }}
+          accessibilityLabel="Actualizar lectura de RAM y disco"
+        >
+          <RefreshCw size={15} color={COLORS.accentCyan} />
+        </Pressable>
+      </View>
 
       {/* Hardware Telemetry Card */}
       <View
@@ -203,20 +241,33 @@ export default function ModelsScreen() {
         </View>
 
         <View className="mt-2.5 flex-row flex-wrap gap-3">
-          <View className="min-w-[44%] flex-1 rounded-xl p-2.5" style={{ backgroundColor: COLORS.bgPrimary }}>
+          <View
+            className="min-w-[44%] flex-1 rounded-xl p-2.5"
+            style={{ backgroundColor: COLORS.bgPrimary }}
+          >
             <Text className="text-[11px]" style={{ color: COLORS.textSecondary }}>
               RAM Total / Asignable
             </Text>
-            <Text className="mt-0.5 text-sm font-mono font-bold" style={{ color: COLORS.textPrimary }}>
+            <Text
+              className="mt-0.5 text-sm font-mono font-bold"
+              style={{ color: COLORS.textPrimary }}
+            >
               {hardware.totalRamGb.toFixed(1)} GB / {hardware.availableRamGb.toFixed(1)} GB
             </Text>
           </View>
-          <View className="min-w-[44%] flex-1 rounded-xl p-2.5" style={{ backgroundColor: COLORS.bgPrimary }}>
+          <View
+            className="min-w-[44%] flex-1 rounded-xl p-2.5"
+            style={{ backgroundColor: COLORS.bgPrimary }}
+          >
             <Text className="text-[11px]" style={{ color: COLORS.textSecondary }}>
               Motor Adaptativo
             </Text>
-            <Text className="mt-0.5 text-sm font-mono font-bold" style={{ color: COLORS.textPrimary }}>
-              ctx {generationParams.n_ctx} · {generationParams.n_threads}T · {generationParams.cache_type_k}
+            <Text
+              className="mt-0.5 text-sm font-mono font-bold"
+              style={{ color: COLORS.textPrimary }}
+            >
+              ctx {generationParams.n_ctx} · {generationParams.n_threads}T ·{' '}
+              {generationParams.cache_type_k}
             </Text>
           </View>
         </View>
@@ -248,7 +299,7 @@ export default function ModelsScreen() {
             <FolderPlus size={16} color={COLORS.bgPrimary} />
           )}
           <Text className="ml-2 text-xs font-bold" style={{ color: COLORS.bgPrimary }}>
-            {importing ? 'Copiando…' : 'Importar .GGUF'}
+            {importing ? 'Importando…' : 'Importar .GGUF'}
           </Text>
         </Pressable>
 
@@ -341,6 +392,7 @@ export default function ModelsScreen() {
               n_ctx: generationParams.n_ctx,
               cache_type_k: generationParams.cache_type_k,
               cache_type_v: generationParams.cache_type_v,
+              mmprojSizeBytes: model.mmproj_size_bytes ?? 0,
             });
 
             return (
@@ -364,7 +416,10 @@ export default function ModelsScreen() {
                           className="rounded-full px-2 py-0.5"
                           style={{ backgroundColor: 'rgba(0, 229, 255, 0.16)' }}
                         >
-                          <Text className="text-[10px] font-bold" style={{ color: COLORS.accentCyan }}>
+                          <Text
+                            className="text-[10px] font-bold"
+                            style={{ color: COLORS.accentCyan }}
+                          >
                             EN RAM
                           </Text>
                         </View>
@@ -393,7 +448,9 @@ export default function ModelsScreen() {
                             } catch (err) {
                               Alert.alert(
                                 'Error actualizando',
-                                err instanceof Error ? err.message : 'No se pudo iniciar la actualización.'
+                                err instanceof Error
+                                  ? err.message
+                                  : 'No se pudo iniciar la actualización.'
                               );
                             }
                           }}
@@ -419,7 +476,8 @@ export default function ModelsScreen() {
                         {model.origin}
                       </Text>
                       <Text className="text-[11px] font-mono" style={{ color: COLORS.textSecondary }}>
-                        {model.quant ?? 'GGUF'} · {formatBytes(model.size_bytes)} · {model.chat_template}
+                        {model.quant ?? 'GGUF'} · {formatBytes(model.size_bytes)} · plantilla:{' '}
+                        {model.chat_template || 'auto'}
                       </Text>
                     </View>
 
@@ -428,6 +486,9 @@ export default function ModelsScreen() {
                         <Eye size={12} color={COLORS.statusGreen} />
                         <Text className="ml-1 text-[11px]" style={{ color: COLORS.statusGreen }}>
                           Visión mmproj lista
+                          {model.mmproj_size_bytes
+                            ? ` (${formatBytes(model.mmproj_size_bytes)})`
+                            : ''}
                         </Text>
                       </View>
                     ) : null}
@@ -493,16 +554,17 @@ export default function ModelsScreen() {
                     <SlidersHorizontal size={16} color={COLORS.textPrimary} />
                   </Pressable>
 
-                  {!model.mmproj_path ? (
-                    <Pressable
-                      onPress={() => void handleAttachMmproj(model)}
-                      className="rounded-xl p-2.5"
-                      style={{ backgroundColor: COLORS.bgElevated }}
-                      accessibilityLabel="Adjuntar proyector mmproj"
-                    >
-                      <Eye size={16} color={COLORS.textSecondary} />
-                    </Pressable>
-                  ) : null}
+                  <Pressable
+                    onPress={() => void handleAttachMmproj(model)}
+                    className="rounded-xl p-2.5"
+                    style={{ backgroundColor: COLORS.bgElevated }}
+                    accessibilityLabel="Vincular o reemplazar proyector mmproj"
+                  >
+                    <Eye
+                      size={16}
+                      color={model.mmproj_path ? COLORS.statusGreen : COLORS.textSecondary}
+                    />
+                  </Pressable>
                 </View>
               </View>
             );

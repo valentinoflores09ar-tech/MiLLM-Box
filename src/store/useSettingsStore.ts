@@ -42,6 +42,7 @@ interface SettingsState {
   activeProfileId: string | null;
 
   bootstrap: () => Promise<void>;
+  refreshHardware: () => Promise<DeviceHardwareInfo>;
   updateGenerationParams: (patch: Partial<GenerationParams>) => Promise<void>;
   resetAdaptiveParams: () => Promise<void>;
   updateRemoteProvider: (
@@ -52,7 +53,7 @@ interface SettingsState {
   saveApiKey: (id: RemoteProviderId, apiKey: string) => Promise<void>;
   saveHfAccessToken: (token: string) => Promise<void>;
   refreshProfiles: () => Promise<void>;
-  setActiveProfile: (profileId: string | null) => Promise<void>;
+  setActiveProfile: (profileId: string | null) => Promise<ProfileRow | null>;
   saveProfile: (profile: ProfileRow) => Promise<void>;
   deleteProfile: (profileId: string) => Promise<void>;
 }
@@ -83,7 +84,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     openai: false,
     gemini: false,
     deepseek: false,
-    'millm-lan': true,
+    'millm-lan': false,
     custom: false,
   },
   hasHfToken: false,
@@ -129,6 +130,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
             remoteProviders[key] = { ...DEFAULT_REMOTE_PROVIDERS[key], ...parsed[key] };
           }
         }
+        // Migrate v1.1.0 saved millm-lan config to require API key (`millm.exe --allow-lan` enforces bearer auth)
+        remoteProviders['millm-lan'].requiresApiKey = true;
       } catch {
         remoteProviders = { ...DEFAULT_REMOTE_PROVIDERS };
       }
@@ -143,9 +146,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     ];
     const keyFlags = await Promise.all(
       providerIds.map(async (id) => {
-        if (!remoteProviders[id].requiresApiKey) return [id, true] as const;
         const val = await getProviderApiKey(id);
-        return [id, Boolean(val && val.length > 0)] as const;
+        return [id, Boolean(val && val.trim().length > 0)] as const;
       })
     );
 
@@ -171,6 +173,12 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     });
   },
 
+  refreshHardware: async () => {
+    const hardware = await getDeviceHardwareInfo();
+    set({ hardware });
+    return hardware;
+  },
+
   updateGenerationParams: async (patch) => {
     const next = { ...get().generationParams, ...patch };
     set({ generationParams: next });
@@ -178,7 +186,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   resetAdaptiveParams: async () => {
-    const next = getAdaptiveGenerationParams(get().hardware);
+    const hw = await get().refreshHardware();
+    const next = getAdaptiveGenerationParams(hw);
     set({ generationParams: next });
     await setSyncMeta(META_GENERATION_PARAMS, JSON.stringify(next));
   },
@@ -199,7 +208,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   saveApiKey: async (id, apiKey) => {
     await saveProviderApiKey(id, apiKey);
-    const configured = !get().remoteProviders[id].requiresApiKey || apiKey.trim().length > 0;
+    const configured = apiKey.trim().length > 0;
     set((state) => ({
       providerKeyConfigured: {
         ...state.providerKeyConfigured,
@@ -220,18 +229,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   setActiveProfile: async (profileId) => {
     set({ activeProfileId: profileId });
-    if (profileId) {
-      await setSyncMeta(META_ACTIVE_PROFILE, profileId);
-      const profile = get().profiles.find((p) => p.id === profileId);
-      if (profile?.params_json) {
-        try {
-          const parsed = JSON.parse(profile.params_json) as Partial<GenerationParams>;
-          await get().updateGenerationParams(parsed);
-        } catch {
-          // Ignore malformed profile params
-        }
+    if (!profileId) {
+      await setSyncMeta(META_ACTIVE_PROFILE, '');
+      return null;
+    }
+    await setSyncMeta(META_ACTIVE_PROFILE, profileId);
+    const profile = get().profiles.find((p) => p.id === profileId) ?? null;
+    if (profile?.params_json) {
+      try {
+        const parsed = JSON.parse(profile.params_json) as Partial<GenerationParams>;
+        await get().updateGenerationParams(parsed);
+      } catch {
+        // Ignore malformed profile params
       }
     }
+    return profile;
   },
 
   saveProfile: async (profile) => {
@@ -243,7 +255,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   deleteProfile: async (profileId) => {
     await deleteProfileRow(profileId);
     const profiles = await listProfiles();
-    const active = get().activeProfileId === profileId ? profiles[0]?.id ?? null : get().activeProfileId;
+    const active =
+      get().activeProfileId === profileId ? profiles[0]?.id ?? null : get().activeProfileId;
     set({ profiles, activeProfileId: active });
     await setSyncMeta(META_ACTIVE_PROFILE, active ?? '');
   },

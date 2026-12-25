@@ -10,8 +10,6 @@ const {
 const REQUIRED_PERMISSIONS = [
   'android.permission.INTERNET',
   'android.permission.CAMERA',
-  'android.permission.FOREGROUND_SERVICE',
-  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
   'android.permission.POST_NOTIFICATIONS',
 ];
 
@@ -26,8 +24,7 @@ ${PROGUARD_RULES_MARKER}
 /**
  * Custom Expo config plugin for MiLLM-Box Android 10-16 (API 26-36) compatibility:
  * - android:largeHeap="true" on <application>
- * - FOREGROUND_SERVICE + FOREGROUND_SERVICE_DATA_SYNC + foregroundServiceType="dataSync"
- * - POST_NOTIFICATIONS (Android 13+), CAMERA (QR only), INTERNET
+ * - POST_NOTIFICATIONS (Android 13+), CAMERA (QR & multimodal vision), INTERNET
  * - millmbox://import and millmbox://catalog intent filters
  * - arm64-v8a ABI filter + 16 KB ELF page alignment (-Wl,-z,max-page-size=16384)
  * - Uncompressed jniLibs packaging (useLegacyPackaging = false) for Android 15/16
@@ -70,25 +67,7 @@ function withMillmBoxManifest(config) {
       app.$['android:largeHeap'] = 'true';
       app.$['android:allowBackup'] = 'false';
 
-      // 3. Declare dataSync foreground service type (mandatory on Android 14-16)
-      if (!Array.isArray(app.service)) {
-        app.service = [];
-      }
-      const serviceName = 'com.millm.box.ModelDownloadService';
-      const hasDownloadService = app.service.some(
-        (svc) => svc && svc.$ && svc.$['android:name'] === serviceName
-      );
-      if (!hasDownloadService) {
-        app.service.push({
-          $: {
-            'android:name': serviceName,
-            'android:exported': 'false',
-            'android:foregroundServiceType': 'dataSync',
-          },
-        });
-      }
-
-      // 4. Ensure millmbox://import & millmbox://catalog intent filters on MainActivity
+      // 3. Ensure millmbox://import & millmbox://catalog intent filters on MainActivity
       if (Array.isArray(app.activity)) {
         const mainActivity =
           app.activity.find(

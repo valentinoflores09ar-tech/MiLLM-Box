@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'MiLLM-Box',
   slug: 'millm-box',
-  version: '1.1.0',
+  version: '1.2.0',
   orientation: 'portrait',
   scheme: 'millmbox',
   userInterfaceStyle: 'dark',
@@ -20,12 +20,12 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     bundleIdentifier: 'com.millm.box',
     infoPlist: {
       NSCameraUsageDescription:
-        'MiLLM-Box usa la cámara solo para escanear códigos QR de Colab Live y MiLLM Studio.',
+        'MiLLM-Box usa la cámara para escanear códigos QR de Colab Live / MiLLM Studio y capturar fotos en modelos con visión.',
     },
   },
   android: {
     package: 'com.millm.box',
-    versionCode: 3,
+    versionCode: 4,
     softwareKeyboardLayoutMode: 'resize',
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
@@ -34,8 +34,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     permissions: [
       'android.permission.INTERNET',
       'android.permission.CAMERA',
-      'android.permission.FOREGROUND_SERVICE',
-      'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
       'android.permission.POST_NOTIFICATIONS',
     ],
     intentFilters: [
@@ -58,7 +56,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       'expo-camera',
       {
         cameraPermission:
-          'MiLLM-Box usa la cámara únicamente para escanear códigos QR de Colab Live y MiLLM Studio.',
+          'MiLLM-Box usa la cámara para escanear códigos QR de Colab Live / MiLLM Studio y tomar fotos en modelos multimodales.',
       },
     ],
     [
@@ -73,7 +71,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
           enableProguardInReleaseBuilds: true,
           enableShrinkResourcesInReleaseBuilds: false,
           // Cleartext is allowed solely for explicit local LAN millm.exe serve endpoints;
-          // model downloaders & deep links strictly enforce HTTPS-only in TypeScript.
+          // model downloaders & deep links strictly enforce public HTTPS-only in TypeScript.
           usesCleartextTraffic: true,
         },
       },

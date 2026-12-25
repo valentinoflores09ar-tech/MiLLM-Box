@@ -39,8 +39,9 @@ export const DEFAULT_REMOTE_PROVIDERS: Record<RemoteProviderId, RemoteProviderCo
     id: 'millm-lan',
     label: 'MiLLM Studio LAN (millm.exe)',
     baseUrl: 'http://192.168.1.100:7860/v1',
-    modelName: 'millm-local',
-    requiresApiKey: false,
+    modelName: 'millm-es-150m',
+    // millm.exe serve --allow-lan strictly enforces bearer auth (`millm.exe keygen`)
+    requiresApiKey: true,
     supportsVision: false,
   },
   custom: {
@@ -104,7 +105,7 @@ export async function getHfToken(): Promise<string | null> {
   }
 }
 
-function buildCompletionsEndpoint(baseUrl: string): string {
+export function buildCompletionsEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (clean.endsWith('/chat/completions')) return clean;
   if (clean.endsWith('/v1') || clean.endsWith('/openai')) {
@@ -277,9 +278,11 @@ export class RemoteApiEngine implements InferenceEngine {
     const apiKey = await getProviderApiKey(config.id);
 
     if (config.requiresApiKey && !apiKey) {
-      throw new Error(
-        `Falta la API Key de ${config.label}. Configúrala de forma segura en la pestaña Lab.`
-      );
+      const hint =
+        config.id === 'millm-lan'
+          ? 'Falta la clave de millm.exe LAN. Ejecuta "millm.exe keygen" en tu PC y guarda la clave millm_sk_... en Lab.'
+          : `Falta la API Key de ${config.label}. Configúrala de forma segura en la pestaña Lab.`;
+      throw new Error(hint);
     }
 
     const endpoint = buildCompletionsEndpoint(config.baseUrl);
@@ -313,112 +316,82 @@ export class RemoteApiEngine implements InferenceEngine {
     let firstTokenTime: number | null = null;
     let approxTokens = 0;
 
-    const body = JSON.stringify({
+    const payloadObj: Record<string, unknown> = {
       model: modelName,
       messages: payloadMessages,
       temperature: params.temperature ?? 0.7,
       top_p: params.top_p ?? 0.9,
       max_tokens: params.max_tokens ?? 1024,
       stream: true,
-    });
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body,
-      signal,
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(
-        `Error HTTP ${response.status} de ${config.label}: ${errText.slice(0, 220) || response.statusText}`
-      );
+    };
+    // millm.exe server natively supports `repeat_penalty` in ChatCompletionRequest
+    if (config.id === 'millm-lan') {
+      payloadObj.repeat_penalty = params.repeat_penalty ?? 1.15;
     }
 
-    const contentType = response.headers.get('content-type') ?? '';
-    const responseBody = (
-      response as unknown as { body?: { getReader?: () => StreamReaderLike } }
-    ).body;
-    const reader = responseBody?.getReader?.();
+    const connectController = new AbortController();
+    const onCallerAbort = () => connectController.abort();
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+    const connectTimer = setTimeout(() => {
+      if (firstTokenTime === null) {
+        connectController.abort();
+      }
+    }, 45000);
 
-    if (reader && contentType.includes('text/event-stream')) {
-      const utf8Decoder = createUtf8StreamDecoder();
-      let buffer = '';
-      let insideThink = false;
-
-      const processSseLine = (rawLine: string) => {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) return;
-        const dataStr = line.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') return;
-
-        try {
-          const parsed = JSON.parse(dataStr) as SseDeltaPayload;
-          const delta = parsed.choices?.[0]?.delta;
-          if (!delta) return;
-
-          if (delta.reasoning_content) {
-            if (!insideThink) {
-              insideThink = true;
-              onToken('<think>');
-            }
-            if (firstTokenTime === null) firstTokenTime = Date.now();
-            approxTokens += 1;
-            onToken(delta.reasoning_content);
-          }
-
-          if (delta.content) {
-            if (insideThink) {
-              insideThink = false;
-              onToken('</think>\n');
-            }
-            if (firstTokenTime === null) firstTokenTime = Date.now();
-            approxTokens += 1;
-            onToken(delta.content);
-          }
-        } catch {
-          // Skip malformed SSE keepalive frames
+    try {
+      let response: Response;
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payloadObj),
+          signal: connectController.signal,
+        });
+      } catch (fetchErr) {
+        if (!signal?.aborted && connectController.signal.aborted) {
+          throw new Error(
+            `Tiempo de espera agotado (45 s) conectando con ${config.label} (${endpoint}). Verifica la IP o conexión.`
+          );
         }
-      };
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          buffer += utf8Decoder.decode(value);
-        }
-
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const rawLine of lines) {
-          processSseLine(rawLine);
-        }
+        throw fetchErr;
       }
 
-      buffer += utf8Decoder.flush();
-      if (buffer.trim()) {
-        processSseLine(buffer);
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        if (response.status === 401 && config.id === 'millm-lan') {
+          throw new Error(
+            'HTTP 401 en millm.exe LAN: genera una clave con "millm.exe keygen" en tu PC y pégala en Lab.'
+          );
+        }
+        throw new Error(
+          `Error HTTP ${response.status} de ${config.label}: ${errText.slice(0, 220) || response.statusText}`
+        );
       }
 
-      if (insideThink) {
-        onToken('</think>\n');
-      }
-    } else {
-      // Fallback for RN Android builds where fetch response.body does not expose ReadableStream
-      const rawText = await response.text();
-      if (rawText.includes('data:')) {
+      clearTimeout(connectTimer);
+
+      const contentType = response.headers.get('content-type') ?? '';
+      const responseBody = (
+        response as unknown as { body?: { getReader?: () => StreamReaderLike } }
+      ).body;
+      const reader = responseBody?.getReader?.();
+
+      if (reader && contentType.includes('text/event-stream')) {
+        const utf8Decoder = createUtf8StreamDecoder();
+        let buffer = '';
         let insideThink = false;
-        for (const rawLine of rawText.split('\n')) {
+
+        const processSseLine = (rawLine: string) => {
           const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
+          if (!line.startsWith('data:')) return;
           const dataStr = line.slice(5).trim();
-          if (!dataStr || dataStr === '[DONE]') continue;
+          if (!dataStr || dataStr === '[DONE]') return;
+
           try {
             const parsed = JSON.parse(dataStr) as SseDeltaPayload;
             const delta = parsed.choices?.[0]?.delta;
-            if (!delta) continue;
+            if (!delta) return;
+
             if (delta.reasoning_content) {
               if (!insideThink) {
                 insideThink = true;
@@ -428,6 +401,7 @@ export class RemoteApiEngine implements InferenceEngine {
               approxTokens += 1;
               onToken(delta.reasoning_content);
             }
+
             if (delta.content) {
               if (insideThink) {
                 insideThink = false;
@@ -438,35 +412,100 @@ export class RemoteApiEngine implements InferenceEngine {
               onToken(delta.content);
             }
           } catch {
-            // Ignore partial lines
+            // Skip malformed SSE keepalive frames
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            buffer += utf8Decoder.decode(value);
+          }
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            processSseLine(rawLine);
           }
         }
+
+        buffer += utf8Decoder.flush();
+        if (buffer.trim()) {
+          processSseLine(buffer);
+        }
+
         if (insideThink) {
           onToken('</think>\n');
         }
       } else {
-        const json = JSON.parse(rawText) as SseDeltaPayload;
-        const fullText = json.choices?.[0]?.message?.content ?? '';
-        if (fullText) {
-          firstTokenTime = Date.now();
-          approxTokens = json.usage?.completion_tokens ?? Math.max(1, Math.ceil(fullText.length / 4));
-          onToken(fullText);
+        // Fallback for RN Android builds where fetch response.body does not expose ReadableStream
+        const rawText = await response.text();
+        if (rawText.includes('data:')) {
+          let insideThink = false;
+          for (const rawLine of rawText.split('\n')) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(dataStr) as SseDeltaPayload;
+              const delta = parsed.choices?.[0]?.delta;
+              if (!delta) continue;
+              if (delta.reasoning_content) {
+                if (!insideThink) {
+                  insideThink = true;
+                  onToken('<think>');
+                }
+                if (firstTokenTime === null) firstTokenTime = Date.now();
+                approxTokens += 1;
+                onToken(delta.reasoning_content);
+              }
+              if (delta.content) {
+                if (insideThink) {
+                  insideThink = false;
+                  onToken('</think>\n');
+                }
+                if (firstTokenTime === null) firstTokenTime = Date.now();
+                approxTokens += 1;
+                onToken(delta.content);
+              }
+            } catch {
+              // Ignore partial lines
+            }
+          }
+          if (insideThink) {
+            onToken('</think>\n');
+          }
+        } else {
+          const json = JSON.parse(rawText) as SseDeltaPayload;
+          const fullText = json.choices?.[0]?.message?.content ?? '';
+          if (fullText) {
+            firstTokenTime = Date.now();
+            approxTokens =
+              json.usage?.completion_tokens ?? Math.max(1, Math.ceil(fullText.length / 4));
+            onToken(fullText);
+          }
         }
       }
+
+      const endTime = Date.now();
+      const ttftMs = Math.max(1, (firstTokenTime ?? endTime) - startTime);
+      const elapsedSec = Math.max(0.001, (endTime - (firstTokenTime ?? startTime)) / 1000);
+      const tokensPerSecond = Number((approxTokens / elapsedSec).toFixed(2));
+      const ramUsedMb = await getCurrentRamUsedMb();
+
+      return {
+        tokensPerSecond: Number.isFinite(tokensPerSecond) ? tokensPerSecond : 0,
+        ttftMs,
+        totalTokens: approxTokens,
+        ramUsedMb,
+      };
+    } finally {
+      clearTimeout(connectTimer);
+      signal?.removeEventListener('abort', onCallerAbort);
     }
-
-    const endTime = Date.now();
-    const ttftMs = Math.max(1, (firstTokenTime ?? endTime) - startTime);
-    const elapsedSec = Math.max(0.001, (endTime - (firstTokenTime ?? startTime)) / 1000);
-    const tokensPerSecond = Number((approxTokens / elapsedSec).toFixed(2));
-    const ramUsedMb = await getCurrentRamUsedMb();
-
-    return {
-      tokensPerSecond: Number.isFinite(tokensPerSecond) ? tokensPerSecond : 0,
-      ttftMs,
-      totalTokens: approxTokens,
-      ramUsedMb,
-    };
   }
 }
 

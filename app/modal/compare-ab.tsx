@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -14,6 +14,7 @@ import { COLORS } from '../../src/constants/theme';
 import { localLlamaEngine } from '../../src/engine/localLlama';
 import { remoteApiEngine } from '../../src/engine/remoteApi';
 import type { GenerationStats, RemoteProviderId } from '../../src/engine/types';
+import { useChatStore } from '../../src/store/useChatStore';
 import { useModelStore } from '../../src/store/useModelStore';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
 
@@ -40,8 +41,17 @@ export default function CompareABModal() {
 
   const localModels = useModelStore((s) => s.models);
   const unloadLocalModel = useModelStore((s) => s.unloadLocalModel);
+  const syncFromEngine = useModelStore((s) => s.syncFromEngine);
   const generationParams = useSettingsStore((s) => s.generationParams);
   const remoteProviders = useSettingsStore((s) => s.remoteProviders);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      void localLlamaEngine.stop();
+      syncFromEngine();
+    };
+  }, [syncFromEngine]);
 
   const choices = useMemo<CompareChoice[]>(() => {
     const locals: CompareChoice[] = localModels.map((m) => ({
@@ -132,6 +142,8 @@ export default function CompareABModal() {
         status: 'error',
         error: err instanceof Error ? err.message : 'Error ejecutando modelo.',
       });
+    } finally {
+      syncFromEngine();
     }
   };
 
@@ -143,6 +155,10 @@ export default function CompareABModal() {
       return;
     }
     if (!prompt.trim()) return;
+
+    if (useChatStore.getState().isGenerating) {
+      await useChatStore.getState().stopGeneration();
+    }
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -158,6 +174,8 @@ export default function CompareABModal() {
         await runSide(b, prompt.trim(), controller.signal, setResultB);
       }
     } finally {
+      syncFromEngine();
+      void useSettingsStore.getState().refreshHardware();
       abortRef.current = null;
       setRunning(false);
     }
@@ -166,6 +184,7 @@ export default function CompareABModal() {
   const handleStop = async () => {
     abortRef.current?.abort();
     await localLlamaEngine.stop();
+    syncFromEngine();
   };
 
   return (
@@ -186,7 +205,11 @@ export default function CompareABModal() {
       <Text className="mt-4 mb-1.5 text-xs font-bold" style={{ color: COLORS.accentCyan }}>
         Modelo A
       </Text>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ gap: 8 }}
+      >
         {choices.map((c) => {
           const active = choiceA === c.id;
           return (
@@ -215,7 +238,11 @@ export default function CompareABModal() {
       <Text className="mt-3.5 mb-1.5 text-xs font-bold" style={{ color: COLORS.accentOrange }}>
         Modelo B
       </Text>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={{ gap: 8 }}
+      >
         {choices.map((c) => {
           const active = choiceB === c.id;
           return (

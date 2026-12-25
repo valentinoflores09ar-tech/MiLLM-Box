@@ -2,6 +2,7 @@
 node_modules/
 .expo/
 dist/
+dist-*/
 web-build/
 npm-debug.*
 yarn-debug.*

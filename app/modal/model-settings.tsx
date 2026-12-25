@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { RotateCcw, Save } from 'lucide-react-native';
@@ -8,6 +8,11 @@ import { COLORS } from '../../src/constants/theme';
 import type { GenerationParams } from '../../src/engine/types';
 import { useModelStore } from '../../src/store/useModelStore';
 import { useSettingsStore } from '../../src/store/useSettingsStore';
+import {
+  CHAT_TEMPLATE_OPTIONS,
+  normalizeChatTemplate,
+  type ChatTemplateName,
+} from '../../src/utils/chatTemplates';
 import { estimateModelRam } from '../../src/utils/ramEstimator';
 
 const CTX_OPTIONS = [1024, 2048, 4096, 8192] as const;
@@ -20,6 +25,7 @@ export default function ModelSettingsModal() {
 
   const hardware = useSettingsStore((s) => s.hardware);
   const globalParams = useSettingsStore((s) => s.generationParams);
+  const refreshHardware = useSettingsStore((s) => s.refreshHardware);
   const updateGenerationParams = useSettingsStore((s) => s.updateGenerationParams);
   const resetAdaptiveParams = useSettingsStore((s) => s.resetAdaptiveParams);
 
@@ -27,7 +33,12 @@ export default function ModelSettingsModal() {
   const loadedModelId = useModelStore((s) => s.loadedModelId);
   const loadedKind = useModelStore((s) => s.loadedKind);
   const saveModelRecommendedParams = useModelStore((s) => s.saveModelRecommendedParams);
+  const saveModelChatTemplate = useModelStore((s) => s.saveModelChatTemplate);
   const loadLocalModel = useModelStore((s) => s.loadLocalModel);
+
+  useEffect(() => {
+    void refreshHardware();
+  }, [refreshHardware]);
 
   const targetModel = useMemo(
     () => models.find((m) => m.id === (params.modelId ?? loadedModelId)) ?? null,
@@ -47,10 +58,15 @@ export default function ModelSettingsModal() {
   }, [targetModel, globalParams]);
 
   const [draft, setDraft] = useState<GenerationParams>(initialDraft);
-  const [numInputs, setNumInputs] = useState<Record<
-    'n_threads' | 'max_tokens' | 'temperature' | 'top_p' | 'min_p' | 'repeat_penalty',
-    string
-  >>({
+  const [selectedTemplate, setSelectedTemplate] = useState<ChatTemplateName>(
+    normalizeChatTemplate(targetModel?.chat_template)
+  );
+  const [numInputs, setNumInputs] = useState<
+    Record<
+      'n_threads' | 'max_tokens' | 'temperature' | 'top_p' | 'min_p' | 'repeat_penalty',
+      string
+    >
+  >({
     n_threads: String(initialDraft.n_threads),
     max_tokens: String(initialDraft.max_tokens),
     temperature: String(initialDraft.temperature),
@@ -66,6 +82,7 @@ export default function ModelSettingsModal() {
       n_ctx: draft.n_ctx,
       cache_type_k: draft.cache_type_k,
       cache_type_v: draft.cache_type_v,
+      mmprojSizeBytes: targetModel?.mmproj_size_bytes ?? 0,
     }
   );
 
@@ -111,16 +128,24 @@ export default function ModelSettingsModal() {
     };
     await updateGenerationParams(sanitized);
     if (targetModel) {
+      await saveModelChatTemplate(targetModel.id, selectedTemplate);
       await saveModelRecommendedParams(targetModel.id, sanitized);
       if (reloadIfLoaded && loadedKind === 'local' && loadedModelId === targetModel.id) {
-        try {
-          await loadLocalModel(targetModel.id, sanitized);
-        } catch (err) {
-          Alert.alert(
-            'Guardado con aviso',
-            err instanceof Error ? err.message : 'No se pudo recargar el contexto.'
-          );
-          return;
+        const contextChanged =
+          sanitized.n_ctx !== globalParams.n_ctx ||
+          sanitized.n_threads !== globalParams.n_threads ||
+          sanitized.cache_type_k !== globalParams.cache_type_k ||
+          sanitized.cache_type_v !== globalParams.cache_type_v;
+        if (contextChanged) {
+          try {
+            await loadLocalModel(targetModel.id, sanitized);
+          } catch (err) {
+            Alert.alert(
+              'Guardado con aviso',
+              err instanceof Error ? err.message : 'No se pudo recargar el contexto.'
+            );
+            return;
+          }
         }
       }
     }
@@ -140,7 +165,8 @@ export default function ModelSettingsModal() {
         {targetModel ? `Ajustes para ${targetModel.name}` : 'Parámetros globales de llama.rn'}
       </Text>
       <Text className="mt-0.5 text-xs" style={{ color: COLORS.textSecondary }}>
-        Hardware detectado: {hardware.totalRamGb.toFixed(1)} GB RAM · {hardware.cpuCores} núcleos CPU.
+        Hardware detectado: {hardware.totalRamGb.toFixed(1)} GB RAM · {hardware.cpuCores} núcleos
+        CPU.
       </Text>
 
       <View className="mt-3">
@@ -149,6 +175,42 @@ export default function ModelSettingsModal() {
           onAutoAdjust={(suggested) => setDraft((prev) => ({ ...prev, ...suggested }))}
         />
       </View>
+
+      {/* Chat Template Selector (per model) */}
+      {targetModel ? (
+        <View className="mt-4">
+          <Text className="mb-1.5 text-xs font-bold" style={{ color: COLORS.textPrimary }}>
+            Plantilla de Chat (Formato de Prompt)
+          </Text>
+          <View className="flex-row flex-wrap gap-2">
+            {CHAT_TEMPLATE_OPTIONS.map((opt) => {
+              const active = selectedTemplate === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setSelectedTemplate(opt.id)}
+                  className="rounded-xl px-3 py-2"
+                  style={{
+                    backgroundColor: active ? COLORS.accentCyan : COLORS.bgSurface,
+                    borderWidth: 1,
+                    borderColor: active ? COLORS.accentCyan : COLORS.borderSubtle,
+                  }}
+                >
+                  <Text
+                    className="text-xs font-bold"
+                    style={{ color: active ? COLORS.bgPrimary : COLORS.textPrimary }}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <Text className="mt-1 text-[11px]" style={{ color: COLORS.textSecondary }}>
+            {CHAT_TEMPLATE_OPTIONS.find((o) => o.id === selectedTemplate)?.hint}
+          </Text>
+        </View>
+      ) : null}
 
       {/* Context Window (n_ctx) */}
       <View className="mt-4">
