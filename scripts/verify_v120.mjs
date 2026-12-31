@@ -364,7 +364,7 @@ test('millm.exe LAN provider enforces requiresApiKey=true matching Rust server.r
 
 test('All source files exist, have clean relative imports, and contain no slow computeFileSha256 calls', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '1.2.0');
+  assert.equal(pkg.version, '1.2.1');
 
   const walk = (dir) => {
     const out = [];

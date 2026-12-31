@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -11,6 +11,8 @@ import {
   Text,
   TextInput,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as DocumentPicker from 'expo-document-picker';
@@ -56,11 +58,18 @@ const REMOTE_PROVIDER_IDS: RemoteProviderId[] = [
   'custom',
 ];
 
+const NEAR_BOTTOM_THRESHOLD_PX = 120;
+const SCROLL_THROTTLE_MS = 120;
+
 export default function ChatScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const listRef = useRef<FlatList<MessageRow>>(null);
   const cameraRef = useRef<CameraView>(null);
+  const isNearBottomRef = useRef(true);
+  const lastScrollAtRef = useRef(0);
+  const pendingScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isGeneratingRef = useRef(false);
   const [cameraPerm, requestCameraPerm] = useCameraPermissions();
 
   const [inputText, setInputText] = useState('');
@@ -91,6 +100,54 @@ export default function ChatScreen() {
   const setAttachedRag = useChatStore((s) => s.setAttachedRag);
   const setAttachedImageUri = useChatStore((s) => s.setAttachedImageUri);
   const clearError = useChatStore((s) => s.clearError);
+
+  isGeneratingRef.current = isGenerating;
+
+  useEffect(() => {
+    return () => {
+      if (pendingScrollTimerRef.current) {
+        clearTimeout(pendingScrollTimerRef.current);
+        pendingScrollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleListScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
+    const distanceFromBottom =
+      contentSize.height - (contentOffset.y + layoutMeasurement.height);
+    isNearBottomRef.current = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+  }, []);
+
+  const scheduleScrollToEnd = useCallback(() => {
+    if (!isNearBottomRef.current) return;
+    const now = Date.now();
+    const elapsed = now - lastScrollAtRef.current;
+
+    if (elapsed >= SCROLL_THROTTLE_MS) {
+      if (pendingScrollTimerRef.current) {
+        clearTimeout(pendingScrollTimerRef.current);
+        pendingScrollTimerRef.current = null;
+      }
+      lastScrollAtRef.current = now;
+      listRef.current?.scrollToEnd({ animated: !isGeneratingRef.current });
+      return;
+    }
+
+    if (!pendingScrollTimerRef.current) {
+      pendingScrollTimerRef.current = setTimeout(() => {
+        pendingScrollTimerRef.current = null;
+        if (!isNearBottomRef.current) return;
+        lastScrollAtRef.current = Date.now();
+        listRef.current?.scrollToEnd({ animated: !isGeneratingRef.current });
+      }, SCROLL_THROTTLE_MS - elapsed);
+    }
+  }, []);
+
+  const handleRegenerate = useCallback(() => {
+    isNearBottomRef.current = true;
+    void regenerateLastResponse();
+  }, [regenerateLastResponse]);
 
   const models = useModelStore((s) => s.models);
   const loadedModelId = useModelStore((s) => s.loadedModelId);
@@ -210,6 +267,7 @@ export default function ChatScreen() {
       return;
     }
     const text = inputText;
+    isNearBottomRef.current = true;
     setInputText('');
     void sendMessage(text);
   };
@@ -437,9 +495,9 @@ export default function ChatScreen() {
           data={messages}
           keyExtractor={(item) => item.id}
           contentContainerStyle={{ padding: 14, paddingBottom: 24 }}
-          onContentSizeChange={() =>
-            listRef.current?.scrollToEnd({ animated: !isGenerating })
-          }
+          onScroll={handleListScroll}
+          scrollEventThrottle={100}
+          onContentSizeChange={scheduleScrollToEnd}
           renderItem={({ item }) => (
             <MessageBubble
               role={item.role}
@@ -449,7 +507,7 @@ export default function ChatScreen() {
               ttftMs={item.ttft_ms}
               onRegenerate={
                 !isGenerating && item.id === lastAssistantMessageId
-                  ? () => void regenerateLastResponse()
+                  ? handleRegenerate
                   : undefined
               }
             />
@@ -998,6 +1056,7 @@ export default function ChatScreen() {
                       <Pressable
                         className="flex-1 pr-2"
                         onPress={() => {
+                          isNearBottomRef.current = true;
                           void selectConversation(item.id);
                           setHistoryOpen(false);
                         }}

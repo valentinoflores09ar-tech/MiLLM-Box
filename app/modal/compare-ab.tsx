@@ -34,6 +34,7 @@ interface SideResult {
 }
 
 const EMPTY_SIDE: SideResult = { text: '', stats: null, status: 'idle' };
+const COMPARE_STREAM_THROTTLE_MS = 50;
 
 export default function CompareABModal() {
   const insets = useSafeAreaInsets();
@@ -89,6 +90,45 @@ export default function CompareABModal() {
     onUpdate: (next: SideResult) => void
   ): Promise<void> => {
     let text = '';
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastFlushAt = 0;
+    let finalized = false;
+
+    const clearFlushTimer = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+    };
+
+    const flushRunningUpdate = () => {
+      clearFlushTimer();
+      if (finalized) return;
+      lastFlushAt = Date.now();
+      onUpdate({ text, stats: null, status: 'running' });
+    };
+
+    const scheduleRunningUpdate = () => {
+      if (finalized) return;
+      const elapsed = Date.now() - lastFlushAt;
+      if (elapsed >= COMPARE_STREAM_THROTTLE_MS) {
+        flushRunningUpdate();
+        return;
+      }
+      if (!flushTimer) {
+        flushTimer = setTimeout(flushRunningUpdate, COMPARE_STREAM_THROTTLE_MS - elapsed);
+      }
+    };
+
+    const handleAbort = () => {
+      clearFlushTimer();
+      if (!finalized) {
+        onUpdate({ text: text.trim(), stats: null, status: 'running' });
+      }
+    };
+
+    signal.addEventListener('abort', handleAbort, { once: true });
+    lastFlushAt = Date.now();
     onUpdate({ text: '', stats: null, status: 'running' });
 
     try {
@@ -104,12 +144,14 @@ export default function CompareABModal() {
           { max_tokens: Math.min(384, generationParams.max_tokens) },
           (tok) => {
             text += tok;
-            onUpdate({ text, stats: null, status: 'running' });
+            scheduleRunningUpdate();
           },
           signal
         );
         // Unload cleanly after side completes so next local model has 100% free RAM
         await localLlamaEngine.unload();
+        finalized = true;
+        clearFlushTimer();
         onUpdate({ text: text.trim(), stats, status: 'done' });
       } else if (choice.kind === 'remote' && choice.remoteProviderId) {
         const config = remoteProviders[choice.remoteProviderId];
@@ -126,16 +168,20 @@ export default function CompareABModal() {
           { max_tokens: Math.min(384, generationParams.max_tokens) },
           (tok) => {
             text += tok;
-            onUpdate({ text, stats: null, status: 'running' });
+            scheduleRunningUpdate();
           },
           signal
         );
+        finalized = true;
+        clearFlushTimer();
         onUpdate({ text: text.trim(), stats, status: 'done' });
       }
     } catch (err) {
       if (choice.kind === 'local') {
         await localLlamaEngine.unload().catch(() => undefined);
       }
+      finalized = true;
+      clearFlushTimer();
       onUpdate({
         text: text.trim(),
         stats: null,
@@ -143,6 +189,9 @@ export default function CompareABModal() {
         error: err instanceof Error ? err.message : 'Error ejecutando modelo.',
       });
     } finally {
+      finalized = true;
+      signal.removeEventListener('abort', handleAbort);
+      clearFlushTimer();
       syncFromEngine();
     }
   };

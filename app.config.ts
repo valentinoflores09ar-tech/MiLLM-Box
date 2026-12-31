@@ -4,7 +4,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ...config,
   name: 'MiLLM-Box',
   slug: 'millm-box',
-  version: '1.2.0',
+  version: '1.2.1',
   orientation: 'portrait',
   scheme: 'millmbox',
   userInterfaceStyle: 'dark',

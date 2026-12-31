@@ -60,6 +60,8 @@ type Listener = (tasks: DownloadTaskState[]) => void;
 
 const MODELS_DIR = `${FileSystem.documentDirectory ?? ''}models/`;
 const META_PERSISTED_DOWNLOADS = 'persisted_downloads_v1';
+const PROGRESS_EMIT_INTERVAL_MS = 200;
+const PROGRESS_EMIT_MIN_DELTA = 0.01; // 1% progress delta
 
 function sanitizeFileSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 90);
@@ -89,6 +91,7 @@ export function isTrustedHuggingFaceUrl(rawUrl: string): boolean {
  */
 class DownloadManager {
   private tasks = new Map<string, DownloadTaskState>();
+  private sortedIds: string[] = [];
   private activeResumables = new Map<string, FileSystem.DownloadResumable>();
   private savedResumeData = new Map<string, string>();
   private cancelledTaskIds = new Set<string>();
@@ -127,6 +130,7 @@ class DownloadManager {
           speedBytesPerSec: 0,
         });
       }
+      this.rebuildSortedOrder();
       this.emit();
     } catch {
       // Ignore corrupt snapshot
@@ -163,11 +167,26 @@ class DownloadManager {
     };
   }
 
+  private rebuildSortedOrder(): void {
+    this.sortedIds = Array.from(this.tasks.values())
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .map((task) => task.id);
+  }
+
   public getTasks(): DownloadTaskState[] {
-    return Array.from(this.tasks.values()).sort((a, b) => b.startedAt - a.startedAt);
+    if (this.sortedIds.length !== this.tasks.size) {
+      this.rebuildSortedOrder();
+    }
+    const ordered: DownloadTaskState[] = [];
+    for (const id of this.sortedIds) {
+      const task = this.tasks.get(id);
+      if (task) ordered.push(task);
+    }
+    return ordered;
   }
 
   private emit(): void {
+    if (this.listeners.size === 0) return;
     const snapshot = this.getTasks();
     for (const listener of this.listeners) {
       listener(snapshot);
@@ -178,12 +197,19 @@ class DownloadManager {
     const prev = this.tasks.get(id);
     if (!prev) return;
     this.tasks.set(id, { ...prev, ...patch });
+    if (patch.startedAt !== undefined && patch.startedAt !== prev.startedAt) {
+      this.rebuildSortedOrder();
+    }
     this.emit();
   }
 
-  private makeProgressHandler(taskId: string) {
+  private makeProgressHandler(taskId: string, options?: { trackSpeed?: boolean; fallbackTotal?: number }) {
+    const trackSpeed = options?.trackSpeed ?? true;
     let lastTickTime = Date.now();
     let lastTickBytes = this.tasks.get(taskId)?.bytesWritten ?? 0;
+    let lastEmitTime = 0;
+    let lastEmitProgress = -1;
+    let lastEmitStatus: DownloadStatus | undefined = this.tasks.get(taskId)?.status;
 
     return (progressData: FileSystem.DownloadProgressData) => {
       if (this.isCancelled(taskId)) return;
@@ -191,14 +217,33 @@ class DownloadManager {
       if (!task) return;
 
       const now = Date.now();
-      const dtSec = (now - lastTickTime) / 1000;
       const totalBytes =
         progressData.totalBytesExpectedToWrite > 0
           ? progressData.totalBytesExpectedToWrite
-          : task.request.sizeBytes;
+          : (options?.fallbackTotal ?? task.request.sizeBytes);
       const progress =
         totalBytes > 0 ? Math.min(1, progressData.totalBytesWritten / totalBytes) : 0;
 
+      const statusChanged = task.status !== lastEmitStatus;
+      const timeElapsed = now - lastEmitTime >= PROGRESS_EMIT_INTERVAL_MS;
+      const progressDelta =
+        lastEmitProgress < 0 || Math.abs(progress - lastEmitProgress) >= PROGRESS_EMIT_MIN_DELTA;
+      const reachedEnd = progress === 1 && lastEmitProgress < 1;
+
+      if (!statusChanged && !timeElapsed && !progressDelta && !reachedEnd) {
+        return;
+      }
+
+      lastEmitTime = now;
+      lastEmitProgress = progress;
+      lastEmitStatus = task.status;
+
+      if (!trackSpeed) {
+        this.updateTask(taskId, { progress });
+        return;
+      }
+
+      const dtSec = (now - lastTickTime) / 1000;
       let speedBytesPerSec = task.speedBytesPerSec;
       if (dtSec >= 0.4) {
         speedBytesPerSec = Math.max(0, (progressData.totalBytesWritten - lastTickBytes) / dtSec);
@@ -261,6 +306,7 @@ class DownloadManager {
     };
 
     this.tasks.set(id, state);
+    this.rebuildSortedOrder();
     if (!this.queue.includes(id)) {
       this.queue.push(id);
     }
@@ -398,6 +444,7 @@ class DownloadManager {
     this.savedResumeData.delete(taskId);
     this.cancelledTaskIds.delete(taskId);
     this.tasks.delete(taskId);
+    this.rebuildSortedOrder();
     this.emit();
     void this.persistResumableSnapshot();
   }
@@ -541,14 +588,10 @@ class DownloadManager {
         task.request.mmprojUrl,
         mmprojDest,
         { headers },
-        (p) => {
-          if (this.isCancelled(taskId)) return;
-          const frac =
-            p.totalBytesExpectedToWrite > 0
-              ? Math.min(1, p.totalBytesWritten / p.totalBytesExpectedToWrite)
-              : 0;
-          this.updateTask(taskId, { progress: frac });
-        }
+        this.makeProgressHandler(taskId, {
+          trackSpeed: false,
+          fallbackTotal: task.request.mmprojSizeBytes ?? 0,
+        })
       );
 
       this.activeResumables.set(taskId, mmResumable);

@@ -220,7 +220,22 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MessageBubble({
+function areMessageBubblePropsEqual(
+  prev: MessageBubbleProps,
+  next: MessageBubbleProps
+): boolean {
+  return (
+    prev.role === next.role &&
+    prev.content === next.content &&
+    prev.imageUri === next.imageUri &&
+    prev.tokPerSec === next.tokPerSec &&
+    prev.ttftMs === next.ttftMs &&
+    (prev.isStreaming ?? false) === (next.isStreaming ?? false) &&
+    prev.onRegenerate === next.onRegenerate
+  );
+}
+
+export const MessageBubble = React.memo(function MessageBubble({
   role,
   content,
   imageUri,
@@ -403,4 +418,4 @@ export function MessageBubble({
       </View>
     </View>
   );
-}
+}, areMessageBubblePropsEqual);
